@@ -145,6 +145,11 @@ The user's goal: an MCP server where the AI, not fixed rules, analyses and decid
 - `option_snapshots.py run` (daily_start job, 0.5 req/s): nearest-expiry NIFTY/BANKNIFTY chains every 5 min,
   +/-20 strikes, to `trader/state/option_snaps/YYYY-MM-DD.jsonl` -- our own intraday option history so
   option buys can be replayed later (no historical intraday option data otherwise).
+- Phone alerts (2026-11-28, `scripts/phone_alerts.py`, called from `ai_trader.py run` every poll and after each
+  AI run): iMessage from the Mac's Messages app to the user's own number (config `trader/state/notify.json`,
+  git-ignored). Sends AI OPEN/CLOSE journal events, watcher equity alerts only while NIFTY is up (fails closed),
+  and a 15:35 summary; one batched message per check; a failed send is retried. Verified from both a terminal
+  and a launchd job (macOS Automation permission granted).
 - NSE's official MCP servers (read-only, no key) are in `.mcp.json` and allowed for the AI: `nse-live`
   (live quotes/indices/movers, 1-5 min refresh) and `nse-history` (bhavcopy daily OHLCV, breadth, VIX).
   No F&O / option chain / intraday bars -- Upstox stays the data source; these are context only.

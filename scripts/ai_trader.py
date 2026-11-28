@@ -33,6 +33,8 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(BASE_DIR, "trader-mcp"))
 sys.path.insert(0, os.path.join(BASE_DIR, "trader-alerts"))
 import book as book_mod  # noqa: E402
+sys.path.insert(0, os.path.join(BASE_DIR, "scripts"))
+import phone_alerts  # noqa: E402  (scripts/phone_alerts.py: iMessage alerts to the user's iPhone)
 
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 STATE = os.path.join(BASE_DIR, "trader", "state")
@@ -228,8 +230,20 @@ def mark(bk):
             emit("MARK %s: %s" % (m["symbol"], m["error"]))
 
 
+def notify(notifier, bk):
+    """Phone alerts (scripts/phone_alerts.py): never let a messaging problem stop trading."""
+    try:
+        sent = notifier.check(bk, now_ist())
+        if sent:
+            emit("PHONE alert sent: %s" % sent.splitlines()[2][:120] if len(sent.splitlines()) > 2 else "PHONE alert sent")
+    except Exception as e:
+        emit("PHONE ERROR %s" % str(e)[:200])
+
+
 def cmd_run(a):
     bk = book_mod.Book()
+    notifier = phone_alerts.Notifier(log=emit)
+    emit("phone alerts: %s" % ("iMessage on" if notifier.enabled else "off (run scripts/phone_alerts.py setup)"))
     emit("AI TRADER start: paper only; marks every %ds in session; AI runs max %d/day, %d min apart. Ctrl-C to stop."
          % (POLL_SECONDS, MAX_RUNS_PER_DAY, MIN_GAP_MIN))
     last_deferred = None
@@ -238,6 +252,7 @@ def cmd_run(a):
         if is_trading_day(now.date()) and OPEN <= now.time() <= datetime.time(16, 0):
             if now.time() <= datetime.time(15, 35):
                 mark(bk)
+            notify(notifier, bk)                 # leads + exits go out before the AI run, not after it
             seen = load_seen()
             reasons = pending_reasons(seen, now)
             last = datetime.datetime.fromisoformat(seen["last_run"]) if seen.get("last_run") else None
@@ -253,6 +268,7 @@ def cmd_run(a):
                     emit("AI SAYS:\n" + run_ai(why, dry=a.dry_run))
                 except Exception as e:
                     emit("AI ERROR %s" % str(e)[-300:])
+                notify(notifier, bk)             # the AI's own trades, right away
             elif reasons and reasons != last_deferred:
                 last_deferred = reasons
                 emit("AI deferred (%s): %s" % ("daily run cap" if seen["runs"] >= MAX_RUNS_PER_DAY else "too soon",
