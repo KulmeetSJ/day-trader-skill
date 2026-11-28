@@ -781,7 +781,7 @@ def build_universe(path):
         raise SystemExit("could not build %s; pass --universe or --watchlist" % path)
 
 
-def options_worker(sym, budget):
+def options_worker(sym, budget, min_rr=None):
     """Child-process mode: print every options signal for one symbol as JSON, each flagged
     `_validated` (SIGNAL VALIDATED and actionable) or not, so the parent can alert the first
     kind and log the second with its rejection reasons.
@@ -802,7 +802,7 @@ def options_worker(sym, budget):
                 sys.stderr.write("options streamer connect failed: %s\n" % _last_line(e))
         if orch.streamer is not None and getattr(orch.specialist, "streamer", None) is None:
             orch.specialist.streamer = orch.streamer
-        res = orch.specialist.analyze_symbol_for_options(sym, max_loss_budget=budget)
+        res = orch.specialist.analyze_symbol_for_options(sym, max_loss_budget=budget, min_reward_risk=min_rr)
     out = []
     for s in res.get("signals") or []:
         s = dict(s, _validated=bool(s.get("signal_state") == STATE_SIGNAL_VALIDATED and s.get("is_actionable")))
@@ -842,10 +842,11 @@ def main(argv=None):
     ap.add_argument("--no-short-signals", action="store_true",
                     help="don't scan bearish setups for rejected.csv (they are never alerted either way)")
     ap.add_argument("--options-worker", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--min-rr", type=float, default=None, help=argparse.SUPPRESS)  # options worker: net R:R gate
     a = ap.parse_args(argv)
     apply_speed_env()
     if a.options_worker:
-        return options_worker(a.options_worker, a.budget)
+        return options_worker(a.options_worker, a.budget, a.min_rr)
     a.options = [s.strip().upper() for s in a.options.split(",") if s.strip()]
     os.chdir(BASE_DIR)
     if a.watchlist:

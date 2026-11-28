@@ -46,19 +46,21 @@ class Base(unittest.TestCase):
 
 
 class TestAlerts(Base):
-    def test_alert_reason_names_the_call_and_says_take_it(self):
+    def test_alert_reason_names_the_call_and_asks_for_judgement(self):
         self.write("opportunities.csv", OPP, [{"date": "2026-11-23", "time": "09:33", "kind": "equity",
                                                "symbol": "ANGELONE", "setup": "ema_alignment", "entry": "337.7",
                                                "stop": "331.0", "target": "352.45"}])
         r = ai_trader.pending_reasons(self.seen, at(9, 40))
         self.assertEqual(len(r), 1)
-        self.assertIn("take each unless a concrete reason says no", r[0])
+        self.assertIn("judge each; take only the ones you can justify", r[0])
         self.assertIn("ANGELONE ema_alignment entry 337.7 stop 331.0 target 352.45", r[0])
         self.assertEqual(ai_trader.pending_reasons(self.seen, at(9, 42)), [])     # not repeated
 
-    def test_prompt_tells_ai_to_take_alerts(self):
-        self.assertIn("TAKE each one", ai_trader.PROMPT)
-        self.assertIn("is not a reason to skip an alert", ai_trader.PROMPT)
+    def test_prompt_treats_alerts_as_leads(self):
+        self.assertIn("LEADS, not orders", ai_trader.PROMPT)
+        self.assertNotIn("TAKE each one", ai_trader.PROMPT)
+        self.assertIn("QUICK-PROFIT", ai_trader.PROMPT)
+        self.assertIn("close_position", ai_trader.PROMPT)
 
 
 class TestRefused(Base):

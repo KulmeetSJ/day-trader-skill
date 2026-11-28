@@ -30,9 +30,11 @@ def test_load_default_us_config():
 
 
 def test_min_reward_risk_cannot_be_under_mandatory():
-    # If user config provides reward_risk 1.5, it must be clamped or rejected
-    cfg = validate_config({"market": "IN", "min_reward_risk": 1.2})
-    assert cfg["min_reward_risk"] == MANDATORY_MIN_REWARD_RISK
+    # The hard floor is 1R (lowered from 2R on 2026-11-28); below it is clamped, above it is kept.
+    assert MANDATORY_MIN_REWARD_RISK == 1.0
+    assert validate_config({"market": "IN", "min_reward_risk": 0.5})["min_reward_risk"] == 1.0
+    assert validate_config({"market": "IN", "min_reward_risk": 1.2})["min_reward_risk"] == 1.2
+    assert validate_config({"market": "IN"})["min_reward_risk"] == 2.0
 
 
 def test_india_paper_only_enforced():

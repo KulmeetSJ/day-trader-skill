@@ -12,6 +12,7 @@
   options_watch run          credit-spread rules 15:10 / tracking 15:40 (long-running)
   equity_calls  run          multi-day scan + tracking 15:45 (long-running)
   ai_trader     run          marks the AI paper book and wakes Claude on new calls (long-running)
+  option_snaps  run          records NIFTY/BANKNIFTY option chains every 5 min (research data; exits at the close)
 Any that is already running is left alone, so running `start` twice is safe. On an NSE holiday or a
 weekend it does nothing (calendar_in). Paper only: none of these place orders anywhere.
 
@@ -39,6 +40,7 @@ JOBS = [
     ("options_watch", ["scripts/options_watch.py", "run"], "options_watch.log", None),
     ("equity_calls", ["scripts/equity_calls.py", "run"], "equity_calls.log", None),
     ("ai_trader", ["scripts/ai_trader.py", "run"], "ai_trader.log", None),
+    ("option_snaps", ["scripts/option_snapshots.py", "run"], "option_snaps.log", datetime.time(15, 30)),
 ]
 
 

@@ -24,11 +24,16 @@ class FakeProvider(object):
     def __init__(self, price=1335.40):
         self.price = price
         self.bars = []
+        # NIFTY rising 09:15-09:55 on the test day: above its open and its EMA20 (trading-pool filter passes)
+        self.nifty_bars = [{"date": "2026-10-21", "start": "%02d:%02d" % divmod(9 * 60 + 15 + 5 * i, 60),
+                            "o": 25000.0 + 10 * i, "c": 25005.0 + 10 * i} for i in range(9)]
 
     def get_quote(self, symbol, exchange="NSE"):
         return {"symbol": symbol, "price": self.price, "data_status": "FIXTURE"}
 
     def get_intraday_data(self, symbol, interval="5m", range_str="1d", exchange="NSE"):
+        if symbol == "NIFTY":
+            return {"bars": self.nifty_bars}
         return {"bars": self.bars}
 
     def get_historical_data(self, symbol, range_str="3mo", interval="1d"):
@@ -58,7 +63,7 @@ class Base(unittest.TestCase):
         self.p = FakeProvider()
         self.clock = Clock()
         self.bk = book_mod.Book(path=os.path.join(d, "book.json"), provider=self.p, cfg=dict(CFG), clock=self.clock,
-                                instruments_path=self.inst_path, options_runner=lambda s, b: self.signals)
+                                instruments_path=self.inst_path, options_runner=lambda s, b, rr=None: self.signals)
         self.signals = []
 
 
@@ -83,6 +88,52 @@ class TestEquityFlow(Base):
         ev = [j["event"] for j in self.bk.journal_tail()]
         self.assertEqual(ev, ["OPEN", "CLOSE"])
 
+    def test_trading_pool_quick_profit_gate_is_1r_investing_keeps_2r(self):
+        # ~1.3R gross target (user decision 2026-11-28): the trading pool takes it at the 1.0 net gate...
+        pv = self.bk.preview_equity("trading", "RELIANCE", stop=1320.0, target=1356.0)
+        self.assertEqual(pv["verdict"], "PASS", pv["reasons"])
+        self.assertGreaterEqual(pv["net_reward_risk"], 1.0)
+        self.assertLess(pv["net_reward_risk"], 2.0)
+        pos = self.bk.place(pv["preview_id"], "Quick intraday long to the day high; stop under the 5m base.")
+        self.assertEqual(pos["status"], "OPEN")                     # fill re-check uses the same pool config
+        # ...the investing pool still needs 2.0, and the shared config is untouched.
+        with self.assertRaises(book_mod.BookError):
+            self.bk.preview_equity("investing", "RELIANCE", stop=1320.0, target=1356.0)
+        self.assertEqual(self.bk.cfg["min_reward_risk"], 2.0)
+        pools = self.bk.summary()["pools"]
+        self.assertEqual((pools["trading"]["min_net_reward_risk"], pools["investing"]["min_net_reward_risk"]), (1.0, 2.0))
+
+    def test_trading_pool_below_1r_still_blocked(self):
+        with self.assertRaises(book_mod.BookError):
+            self.bk.preview_equity("trading", "RELIANCE", stop=1320.0, target=1345.0)   # ~0.6R
+
+    def test_options_worker_gets_the_trading_pool_gate(self):
+        seen = []
+        self.bk.options_runner = lambda s, b, rr=None: seen.append(rr) or []
+        self.bk.preview_options("NIFTY")
+        self.assertEqual(seen, [1.0])
+
+    def test_trading_longs_blocked_when_nifty_is_down(self):
+        self.p.nifty_bars = [dict(b, c=24990.0 - 10 * i) for i, b in enumerate(self.p.nifty_bars)]
+        with self.assertRaises(book_mod.BookError) as cm:
+            self.bk.preview_equity("trading", "RELIANCE", stop=1320.0, target=1376.0)
+        self.assertIn("NIFTY_FILTER", str(cm.exception))
+        pv = self.bk.preview_equity("investing", "RELIANCE", stop=1290.0, target=1450.0)   # investing: no filter
+        self.assertNotIn("NIFTY_FILTER", " ".join(pv["reasons"]))
+
+    def test_nifty_filter_fails_closed_and_ignores_the_forming_bar(self):
+        self.p.nifty_bars = []
+        with self.assertRaises(book_mod.BookError):
+            self.bk.preview_equity("trading", "RELIANCE", stop=1320.0, target=1376.0)
+        # only the 09:55 bar (still forming at 09:58) is up; the completed ones are falling -> blocked
+        falling = [{"date": "2026-10-21", "start": "%02d:%02d" % divmod(9 * 60 + 15 + 5 * i, 60),
+                    "o": 25000.0, "c": 24990.0 - 10 * i} for i in range(8)]
+        self.p.nifty_bars = falling + [{"date": "2026-10-21", "start": "09:55", "o": 24920.0, "c": 25100.0}]
+        self.clock.set("09:58")
+        self.assertFalse(self.bk.nifty_trend()["up"])
+        self.clock.set("10:00")
+        self.assertTrue(self.bk.nifty_trend()["up"])                  # 09:55 bar now complete: 25100 > open, EMA
+
     def test_stop_checked_before_target(self):
         pv = self.bk.preview_equity("trading", "RELIANCE", stop=1320.0, target=1376.0)
         self.bk.place(pv["preview_id"], "Testing the stop path with a reasoned entry.")
@@ -103,6 +154,14 @@ class TestEquityFlow(Base):
         # stop so far that Rs 2,000 max loss leaves R:R or sizing impossible -> refused, never resized
         with self.assertRaises(book_mod.BookError):
             self.bk.preview_equity("trading", "RELIANCE", stop=1000.0, target=1340.0)
+
+    def test_a_stale_lower_entry_is_sized_at_the_live_price(self):
+        live = self.p.price
+        pv = self.bk.preview_equity("trading", "RELIANCE", stop=1320.0, target=1376.0, entry=live - 5)
+        self.assertEqual(pv["verdict"], "PASS", pv["reasons"])
+        self.assertAlmostEqual(pv["entry"], live)
+        self.assertTrue(any("sized and risk-checked at the live price" in w for w in pv["warnings"]))
+        self.assertFalse(any("transaction-cost estimate" in r for r in pv["reasons"]))
 
     def test_window_block_after_cutoff(self):
         self.clock.set("15:10")

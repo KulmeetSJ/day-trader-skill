@@ -30,8 +30,10 @@ INSTRUCTIONS = (
     "(intraday, flat by 15:20) and 'investing' (multi-day); during this testing stage the pool cap is reported "
     "but does not refuse trades (each trade is sized as if its pool were empty). Every trade is sized by the budget engine and must "
     "PASS trader-risk (Rs 2,000 max loss per trade, Rs 5,000 risk at stops per day per pool, 3 entries/day, "
-    "net reward:risk >= 2 after charges, long only, no entries after 15:00). You cannot override a BLOCK -- "
-    "pick another trade or do nothing. Doing nothing is a valid, often correct, decision. Exits at stop, "
+    "net reward:risk after charges >= 1.0 in the trading pool (quick-profit intraday style) and >= 2.0 in the "
+    "investing pool, long only, no entries after 15:00). You cannot override a BLOCK -- pick another trade. "
+    "Trading-pool stock longs only while NIFTY is up (NIFTY_FILTER). "
+    "Book profit early with close_position when a move stalls. Exits at stop, "
     "target, 15:20 flat-by and the time stop are automatic. Always give a specific rationale; it is scored "
     "against the outcome.")
 

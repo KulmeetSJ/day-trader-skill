@@ -47,6 +47,16 @@ TICK = 0.05                   # NSE equity / option tick for the paper slippage
 MAX_DRIFT_R = 0.25            # refuse a fill this far (in R) above the previewed entry: it is a new trade
 FLAT_BY = datetime.time(15, 20)
 MAX_HOLD_DAYS = 60
+# Quick-profit style for the TRADING pool (user decision 2026-11-28): intraday equity and option buys need
+# net reward:risk >= 1.0 after charges instead of the config's 2.0, so a realistic intraday target (and
+# booking profit early with close_position) is allowed. The investing pool keeps the config minimum.
+# Per-trade loss, daily loss, trades/day, long-only and paper-only are unchanged. 1.0 is the schema's floor.
+TRADING_MIN_RR = 1.0
+# Trading-pool equity longs only while NIFTY is up (user OK 2026-11-28): last completed 5m close above the
+# session open AND above the EMA20 of 5m closes. Best variant of the 6-month quick-profit replay
+# (-Rs 2.7k vs -Rs 41k unfiltered, May 28..Nov 26 2026). Fails closed when NIFTY bars are missing.
+NIFTY_UP_REQUIRED = True
+NIFTY_EMA = 20
 _LOCK = threading.Lock()
 
 
@@ -107,6 +117,12 @@ class Book(object):
             raise BookError("config has no positive 'budget' for the pool cap")
         return v
 
+    def pool_cfg(self, pool):
+        """The config one pool trades under: the trading pool runs at TRADING_MIN_RR net reward:risk."""
+        if pool == "trading":
+            return dict(self.cfg, min_reward_risk=TRADING_MIN_RR)
+        return self.cfg
+
     def open_positions(self, book, pool=None):
         return [p for p in book["positions"] if p["status"] == "OPEN" and (pool is None or p["pool"] == pool)]
 
@@ -137,6 +153,31 @@ class Book(object):
         book["journal"].append(dict(kw, event=event, at=self.clock().strftime("%Y-%m-%d %H:%M:%S")))
 
     # ------------------------------------------------------------ equity
+    def nifty_trend(self):
+        """NIFTY's intraday state from completed 5m bars: {up, close, open, ema20, at}. Raises BookError
+        (fail closed) when today's bars are missing."""
+        now = self.clock()
+        today, now_hm = now.date().isoformat(), now.strftime("%H:%M")
+        d = self.provider.get_intraday_data("NIFTY", interval="5m", range_str="5d")
+        bars = []
+        for b in d.get("bars") or []:
+            if b.get("c") is None or not b.get("date") or not b.get("start"):
+                continue
+            h, m = map(int, b["start"].split(":"))
+            end = "%02d:%02d" % divmod(h * 60 + m + 5, 60)
+            if b["date"] < today or (b["date"] == today and end <= now_hm):   # completed bars only
+                bars.append(b)
+        todays = [b for b in bars if b["date"] == today]
+        if not todays:
+            raise BookError("NIFTY_FILTER: no completed NIFTY 5m bar today yet -- can't confirm NIFTY is up")
+        k, ema = 2.0 / (NIFTY_EMA + 1), None
+        for b in bars:
+            c = float(b["c"])
+            ema = c if ema is None else c * k + ema * (1 - k)
+        close, open_ = float(todays[-1]["c"]), float(todays[0].get("o") or todays[0]["c"])
+        return {"up": close > open_ and close > ema, "close": close, "open": open_, "ema20": round(ema, 2),
+                "at": todays[-1]["start"]}
+
     def preview_equity(self, pool, symbol, stop, target, entry=None, setup="ai_discretionary"):
         """Size + risk-check a long equity trade. Returns the sized order, the trader-risk verdict and,
         on PASS, a preview_id to place within PREVIEW_TTL_MIN minutes. Nothing is recorded as a trade."""
@@ -145,8 +186,17 @@ class Book(object):
             raise BookError("pool must be 'trading' (intraday) or 'investing' (multi-day)")
         sym = str(symbol).strip().upper()
         price, tier = self.quote(sym)
-        entry = float(entry) if entry is not None else price
+        asked = float(entry) if entry is not None else None
+        # A paper fill happens at the live price, so an asked entry BELOW it (an alert's older trigger price)
+        # is not reachable: size and risk-check at the live price. Sizing at the stale lower price understated
+        # the risk, and trader-risk then blocked it with a confusing cost-estimate mismatch.
+        entry = price if asked is None else max(asked, price)
         stop, target = float(stop), float(target)
+        if pool == "trading" and NIFTY_UP_REQUIRED:
+            nt = self.nifty_trend()
+            if not nt["up"]:
+                raise BookError("NIFTY_FILTER: trading-pool longs need NIFTY up; at %s NIFTY %.2f vs open %.2f, "
+                                "EMA20 %.2f" % (nt["at"], nt["close"], nt["open"], nt["ema20"]))
         if not stop < entry < target:
             raise BookError("long only: need stop < entry < target (got stop %.2f, entry %.2f, target %.2f)"
                             % (stop, entry, target))
@@ -161,18 +211,18 @@ class Book(object):
                     "currency": "INR", "provider": "ai_book", "data_status": tier,
                     "flat_by": "positional" if style == "positional" else "15:20"}
             try:
-                s = size.size_trade(plan, self.cfg, cash=room, today=now.date(), market="IN",
+                s = size.size_trade(plan, self.pool_cfg(pool), cash=room, today=now.date(), market="IN",
                                     trading_style=style, exchange="NSE", instruments_path=self.instruments_path)
             except Exception as e:
                 raise BookError("BUDGET: %s" % str(e).strip().splitlines()[-1])
             if s.get("refusal") or not s.get("qty"):
                 raise BookError("BUDGET: %s" % (s.get("refusal") or "qty 0 within Rs %.0f free" % room))
-            order = size.build_order(s, self.cfg)
+            order = size.build_order(s, self.pool_cfg(pool))
             order["trading_style"] = style
             positions = [{"symbol": p["symbol"], "qty": p["qty"]} for p in self.open_positions(book, pool)
                          if p["kind"] == "equity"]
             now_utc = now.astimezone(datetime.timezone.utc).replace(tzinfo=None)
-            res = risk.check([order], self.cfg, portfolio={"cash": room, "positions": positions},
+            res = risk.check([order], self.pool_cfg(pool), portfolio={"cash": room, "positions": positions},
                              prices={sym: price}, state=self.pool_state(book, pool), now=now_utc,
                              price_times={sym: now_utc}, market="IN", instruments_path=self.instruments_path)
             r = res["results"][0]
@@ -183,6 +233,9 @@ class Book(object):
                    "est_charges_inr": (s.get("transaction_costs") or {}).get("total"),
                    "last_price": price, "data_status": tier, "pool_free_inr": round(self.room(book, pool), 2),
                    "capital_cap_enforced": bool(capital.ENFORCE)}
+            if asked is not None and entry > asked:
+                out["warnings"].append("asked entry %.2f is below the live price %.2f; sized and risk-checked at "
+                                       "the live price (where a fill would happen)" % (asked, price))
             if r["verdict"] == "PASS":
                 pid = "EQ-" + hashlib.sha256(("%s|%s" % (r["fingerprint"], now.isoformat())).encode()).hexdigest()[:10]
                 book["previews"][pid] = dict(out, kind="equity", fingerprint=r["fingerprint"], order=order,
@@ -197,7 +250,7 @@ class Book(object):
         Only SIGNAL VALIDATED + actionable buys get a preview_id; the rest come back with their
         rejection reasons for the AI to read. Spreads/sells are never placeable here."""
         budget = float(budget or self.cfg.get("max_loss_per_trade_inr") or 2000.0)
-        sigs = self.options_runner(str(underlying).strip().upper(), budget)
+        sigs = self.options_runner(str(underlying).strip().upper(), budget, TRADING_MIN_RR)
         out = []
         with _LOCK:
             book = load(self.path)
@@ -321,7 +374,7 @@ class Book(object):
         positions = [{"symbol": p["symbol"], "qty": p["qty"]} for p in self.open_positions(book, pool)
                      if p["kind"] == "equity"]
         now_utc = now.astimezone(datetime.timezone.utc).replace(tzinfo=None)
-        res = risk.check([pv["order"]], self.cfg, portfolio={"cash": self.sizing_room(book, pool), "positions": positions},
+        res = risk.check([pv["order"]], self.pool_cfg(pool), portfolio={"cash": self.sizing_room(book, pool), "positions": positions},
                          prices={pv["symbol"]: float(pv["entry"])}, state=self.pool_state(book, pool), now=now_utc,
                          price_times={pv["symbol"]: now_utc}, market="IN", instruments_path=self.instruments_path)
         r0 = res["results"][0]
@@ -453,6 +506,7 @@ class Book(object):
                 "today_net_inr": round(today_net, 2), "entries_today": len(entries_today),
                 "risk_at_stops_today_inr": round(sum(float(o.get("max_loss") or 0) for o in entries_today), 2),
                 "trades_closed": len(closed), "wins": sum(1 for p in closed if p["net_inr"] > 0),
+                "min_net_reward_risk": self.pool_cfg(pool).get("min_reward_risk"),
                 "open": self.open_positions(book, pool)}
         out["limits"] = {k: self.cfg.get(k) for k in ("max_loss_per_trade_inr", "max_daily_loss_inr",
                                                        "max_trades_per_day", "min_reward_risk", "no_entries_after")}
@@ -462,11 +516,11 @@ class Book(object):
         return load(self.path)["journal"][-int(n):]
 
 
-def run_options_worker(sym, budget):
+def run_options_worker(sym, budget, min_rr=None):
     """The trader-options specialist in its own subprocess with a hard timeout (same isolation as
     scripts/market_watch.py). Returns its signal list, each flagged `_validated`."""
     cmd = [sys.executable, os.path.join(BASE_DIR, "scripts", "market_watch.py"), "--options-worker", sym,
-           "--budget", str(budget)]
+           "--budget", str(budget)] + (["--min-rr", str(min_rr)] if min_rr is not None else [])
     out = subprocess.run(cmd, cwd=BASE_DIR, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          universal_newlines=True, timeout=120)
     if out.returncode != 0:

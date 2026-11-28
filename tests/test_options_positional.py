@@ -89,6 +89,20 @@ class TestSchedule(unittest.TestCase):
         self.assertEqual(exp, datetime.date(2026, 12, 29))
         self.assertEqual(pos.trading_days_until(entry, exp), rule["days_before"])
 
+    def test_weekly_rule_enters_two_sessions_before_each_weekly_expiry(self):
+        rule = next(r for r in pos.RULES if r["expiry"] == "weekly")
+        self.assertEqual((rule["symbol"], rule["side"], rule["days_before"]), ("NIFTY", "PE", 2))
+        exp, entry = pos.entry_expiry(datetime.date(2026, 11, 26), rule)
+        self.assertEqual((exp, entry), (datetime.date(2026, 12, 1), datetime.date(2026, 11, 27)))
+        # the day after the entry day rolls to the following week's expiry
+        exp2, entry2 = pos.entry_expiry(datetime.date(2026, 11, 30), rule)
+        self.assertEqual(exp2, datetime.date(2026, 12, 8))
+        self.assertEqual(pos.trading_days_until(entry2, exp2), 2)
+
+    def test_unknown_expiry_kind_fails_closed(self):
+        with self.assertRaises(pos.SpreadError):
+            pos.entry_expiry(datetime.date(2026, 11, 26), dict(pos.RULES[0], expiry="daily"))
+
     def test_rolls_to_next_month_after_entry_day(self):
         exp, entry = pos.entry_expiry(datetime.date(2026, 11, 19), dict(pos.RULES[0]))
         self.assertEqual(exp, datetime.date(2026, 12, 29))
@@ -111,16 +125,29 @@ class TestWatchLedger(unittest.TestCase):
         ow.LEDGER_CSV, ow.CALLS_CSV, ow.evaluate, ow.notify, ow.provider = self.orig
         ow.capital_free = self.orig_cf
 
-    def test_one_open_spread_at_a_time(self):
-        nifty, bank = pos.RULES
-        _, e1 = pos.entry_expiry(datetime.date(2026, 12, 1), nifty)
-        _, e2 = pos.entry_expiry(datetime.date(2026, 12, 1), bank)
-        ow.check(today=e2)              # BANKNIFTY entry day: opens one
-        ow.check(today=e1)              # NIFTY entry day: blocked, one already open
-        led = ow.read_csv(ow.LEDGER_CSV)
-        self.assertEqual(len(led), 1)
+    def test_at_most_two_open_spreads_and_one_per_rule(self):
+        nifty, bank, weekly = pos.RULES[:3]
+        _, e_bank = pos.entry_expiry(datetime.date(2026, 12, 1), bank)       # 2026-12-14
+        _, e_week = pos.entry_expiry(e_bank, weekly)                           # 2026-12-18, expires 12-22
+        _, e_nifty = pos.entry_expiry(datetime.date(2026, 12, 1), nifty)     # 2026-12-21
+        self.assertTrue(e_bank < e_week < e_nifty)
+        ow.check(today=e_bank)          # opens BANKNIFTY
+        ow.check(today=e_week)          # opens the weekly: two open
+        ow.check(today=e_nifty)         # blocked: two already open
+        self.assertEqual(len(ow.read_csv(ow.LEDGER_CSV)), 2)
         calls = ow.read_csv(ow.CALLS_CSV)
-        self.assertEqual([c["status"] for c in calls], ["CALL", "OPEN_RISK"])
+        self.assertEqual([c["status"] for c in calls], ["CALL", "CALL", "OPEN_RISK"])
+        self.assertIn("2 spreads already open", calls[-1]["reasons"])
+
+    def test_one_open_spread_per_rule(self):
+        weekly = pos.RULES[2]
+        _, e1 = pos.entry_expiry(datetime.date(2026, 11, 26), weekly)
+        ow.check(today=e1)
+        led = ow.read_csv(ow.LEDGER_CSV)
+        led[0]["id"] = "older|id"       # same rule, different expiry, still open
+        ow.write_csv(ow.LEDGER_CSV, ow.LEDGER_FIELDS, led)
+        ow.check(today=e1)
+        self.assertEqual(ow.read_csv(ow.CALLS_CSV)[-1]["reasons"], "this rule already has a spread open")
 
     def test_capital_cap_blocks_spread_that_does_not_fit(self):
         orig, enforce = ow.capital_free, ow.capital.ENFORCE

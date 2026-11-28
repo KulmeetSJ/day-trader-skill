@@ -27,6 +27,11 @@ RULES = (
      "side": "CE", "delta": 0.20, "width_steps": 2},
     {"name": "BANKNIFTY monthly trend spread", "symbol": "BANKNIFTY", "expiry": "monthly", "days_before": 10,
      "side": "trend", "delta": 0.20, "width_steps": 2},
+    # Added 2026-11-26 (user: monthly-only meant no options trade in a week). Passes under both bases too, but
+    # thinner: holdout avg +Rs 136 (trading-day basis) / +Rs 200 (calendar) per lot, ~88% wins, avg loss
+    # ~Rs -5,000, worst run ~Rs -23,000. Model-validated only, like the others.
+    {"name": "NIFTY weekly Bull Put", "symbol": "NIFTY", "expiry": "weekly", "days_before": 2,
+     "side": "PE", "delta": 0.20, "width_steps": 2},
 )
 
 
@@ -59,12 +64,31 @@ def next_monthly_expiry(today, symbol):
     raise SpreadError("no monthly expiry found after %s" % today)
 
 
-def entry_expiry(today, rule):
-    """The expiry this rule would trade from `today`: this month's if its entry day hasn't passed,
-    otherwise next month's. Returns (expiry, entry_date)."""
+def next_weekly_expiry(today, symbol):
     import calendar_in
-    e = next_monthly_expiry(today, rule["symbol"])
+    y, m = today.year, today.month
     for _ in range(3):
+        for e in sorted(calendar_in.get_weekly_expiries(y, m, underlying=symbol)):
+            if e >= today:
+                return e
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    raise SpreadError("no weekly expiry found after %s" % today)
+
+
+def next_expiry(today, rule):
+    if rule.get("expiry") == "weekly":
+        return next_weekly_expiry(today, rule["symbol"])
+    if rule.get("expiry") == "monthly":
+        return next_monthly_expiry(today, rule["symbol"])
+    raise SpreadError("unknown expiry kind %r for %s" % (rule.get("expiry"), rule.get("name")))
+
+
+def entry_expiry(today, rule):
+    """The expiry this rule would trade from `today`: the next (weekly or monthly) expiry if its entry
+    day hasn't passed, otherwise the one after. Returns (expiry, entry_date)."""
+    import calendar_in
+    e = next_expiry(today, rule)
+    for _ in range(6):
         d, n = e, 0
         while n < rule["days_before"]:
             d -= datetime.timedelta(days=1)
@@ -73,7 +97,7 @@ def entry_expiry(today, rule):
                 n += 1
         if d >= today:
             return e, d
-        e = next_monthly_expiry(e + datetime.timedelta(days=1), rule["symbol"])
+        e = next_expiry(e + datetime.timedelta(days=1), rule)
     raise SpreadError("could not place the entry day for %s" % rule["name"])
 
 

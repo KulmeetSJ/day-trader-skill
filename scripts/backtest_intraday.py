@@ -116,17 +116,30 @@ def cmd_fetch(a):
 _W = {}
 
 
-def _worker_init(bars_path):
+def _worker_init(split_dir):
     import entry
     import scan
     _W["entry"], _W["scan"] = entry, scan
     _W["cfg"] = entry.read_config(None, market="IN")
-    _W["bars"] = load_bars(bars_path)
+    _W["split"] = split_dir
+
+
+def _split_bars(bars_path):
+    """One file per symbol next to the bars file, so a worker holds one symbol, not the whole year
+    (7 workers x the full 1-year file ran a 16 GB Mac out of memory on 2026-11-26)."""
+    d = bars_path[:-5] + "_split" if bars_path.endswith(".json") else bars_path + "_split"
+    if not os.path.isdir(d):
+        os.makedirs(d)
+        for sym, series in load_bars(bars_path).items():
+            with open(os.path.join(d, sym + ".json"), "w") as fh:
+                json.dump(series, fh)
+    return d
 
 
 def _signals_for(sym):
     entry, scan, cfg = _W["entry"], _W["scan"], _W["cfg"]
-    series = _W["bars"][sym]
+    with open(os.path.join(_W["split"], sym + ".json")) as fh:
+        series = json.load(fh)
     days = sorted(sessions(series))
     rows = []
     for i in range(WARMUP_SESSIONS, len(days)):
@@ -164,16 +177,43 @@ def _signals_for(sym):
 
 
 def cmd_signals(a):
-    bars = load_bars(a.bars)
-    syms = sorted(s for s in bars if s != "NIFTY")
+    split = _split_bars(a.bars)
+    syms = sorted(f[:-5] for f in os.listdir(split) if f.endswith(".json") and f != "NIFTY.json")
     if a.limit:
         syms = syms[:a.limit]
+    done = set()
+    if a.resume and os.path.exists(a.out):
+        # a symbol counts as done only if a later symbol also finished (imap_unordered order is not
+        # alphabetical, so drop the last symbol written: it may be partial)
+        order = []
+        with open(a.out) as fh:
+            for line in fh:
+                try:
+                    sym = json.loads(line)["sym"]
+                except (ValueError, KeyError):
+                    continue
+                if not order or order[-1] != sym:
+                    order.append(sym)
+        done = set(order[:-1])
+        keep = []
+        with open(a.out) as fh:
+            for l in fh:
+                try:
+                    if json.loads(l).get("sym") in done:
+                        keep.append(l)
+                except ValueError:
+                    continue                     # a line cut off when the run died
+        with open(a.out, "w") as fh:
+            fh.writelines(keep)
+        print("resume: %d symbols already done" % len(done), flush=True)
+    syms = [s for s in syms if s not in done]
     t0 = time.time()
     n = 0
-    with open(a.out, "w") as fh, multiprocessing.Pool(a.workers, _worker_init, (a.bars,)) as pool:
+    with open(a.out, "a" if a.resume else "w") as fh, multiprocessing.Pool(a.workers, _worker_init, (split,)) as pool:
         for k, rows in enumerate(pool.imap_unordered(_signals_for, syms)):
             for r in rows:
                 fh.write(json.dumps(r) + "\n")
+            fh.flush()
             n += len(rows)
             if (k + 1) % 20 == 0:
                 print("%d/%d symbols, %d signals, %.0fs" % (k + 1, len(syms), n, time.time() - t0), flush=True)
@@ -218,25 +258,39 @@ def stop_for(rule, sig, D):
     return s if 0 < s < e else None
 
 
+_NIFTY_EMA = {}
+
+
+def _nifty_ema(nifty_sessions):
+    """EMA20 of NIFTY 5m closes at every (date, slot), computed once per process (was O(n^2) per call)."""
+    key = id(nifty_sessions)
+    if key not in _NIFTY_EMA:
+        k, ema, out = 2.0 / 21, None, {}
+        for d in sorted(nifty_sessions):
+            for sl in sorted(nifty_sessions[d]):
+                c = nifty_sessions[d][sl]["c"]
+                ema = c if ema is None else c * k + ema * (1 - k)
+                out[(d, sl)] = ema
+        _NIFTY_EMA.clear()
+        _NIFTY_EMA[key] = out
+    return _NIFTY_EMA[key]
+
+
 def nifty_up(nifty_sessions, date, slot):
     """NIFTY above its session open and its EMA20 of 5m closes at the signal bar."""
     D = nifty_sessions.get(date) or {}
     if slot not in D or 0 not in D:
         return None
-    closes = []
-    for d in sorted(nifty_sessions):
-        if d > date:
-            break
-        for sl in sorted(nifty_sessions[d]):
-            if d == date and sl > slot:
-                break
-            closes.append(nifty_sessions[d][sl]["c"])
-    k = 2.0 / 21
-    ema = closes[0]
-    for c in closes[1:]:
-        ema = c * k + ema * (1 - k)
     c = D[slot]["c"]
-    return c > D[0]["o"] and c > ema
+    return c > D[0]["o"] and c > _nifty_ema(nifty_sessions)[(date, slot)]
+
+
+def rel_strength(D, nifty_sessions, date, slot):
+    """Stock % change since its session open minus NIFTY's, at the signal bar (None if unknown)."""
+    N = nifty_sessions.get(date) or {}
+    if slot not in D or 0 not in D or slot not in N or 0 not in N or not D[0]["o"] or not N[0]["o"]:
+        return None
+    return (D[slot]["c"] / D[0]["o"] - 1.0) - (N[slot]["c"] / N[0]["o"] - 1.0)
 
 
 FILTERS = {
@@ -250,6 +304,15 @@ FILTERS = {
     "followthrough": lambda s, ctx: ctx.get("next_close") is not None and ctx["next_close"] >= s["entry"],
     # Trigger-bar volume vs the prior 20 bars (trader-entry's _rolling_avg_vol definition).
     "vol1": lambda s, ctx: ctx.get("vx") is not None and ctx["vx"] >= 1.0,
+    # Round 2 (2026-11-26, 1-year Upstox bars). Pre-registered before looking at results.
+    "vol2": lambda s, ctx: ctx.get("vx") is not None and ctx["vx"] >= 2.0,
+    "rs_up": lambda s, ctx: ctx.get("rs") is not None and ctx["rs"] > 0,
+    "midday": lambda s, ctx: "10:00" <= s["time"] <= "13:30",
+    "before1130": lambda s, ctx: s["time"] <= "11:30",
+    "only_breakout": lambda s, ctx: s["setup"] == "breakout_intraday",
+    "only_vwap": lambda s, ctx: s["setup"] == "vwap_reclaim",
+    "only_ema": lambda s, ctx: s["setup"] == "ema_alignment",
+    "only_rsi": lambda s, ctx: s["setup"] == "rsi_momentum",
 }
 
 
@@ -414,6 +477,21 @@ VARIANTS = [
     ("swing 2.2R LATE +followthrough", "swing", 2.2, ("followthrough",), None, "next"),
     ("swing 2.2R LATE +followthrough+vol1", "swing", 2.2, ("followthrough", "vol1"), None, "next"),
     ("swing 2.2R LATE +vol1", "swing", 2.2, ("vol1",), None, "next"),
+    # Round 2 (2026-11-26): the live watcher's plan (swing stop, 2.2R) + one idea at a time, then pairs.
+    ("R2 swing 2.2R +rs_up", "swing", 2.2, ("rs_up",), None),
+    ("R2 swing 2.2R +vol2", "swing", 2.2, ("vol2",), None),
+    ("R2 swing 2.2R +midday", "swing", 2.2, ("midday",), None),
+    ("R2 swing 2.2R +before1130", "swing", 2.2, ("before1130",), None),
+    ("R2 swing 2.2R only breakout", "swing", 2.2, ("only_breakout",), None),
+    ("R2 swing 2.2R only vwap", "swing", 2.2, ("only_vwap",), None),
+    ("R2 swing 2.2R only ema", "swing", 2.2, ("only_ema",), None),
+    ("R2 swing 2.2R only rsi", "swing", 2.2, ("only_rsi",), None),
+    ("R2 swing 2.2R +rs_up+nifty_up", "swing", 2.2, ("rs_up", "nifty_up"), None),
+    ("R2 swing 2.2R +rs_up+vol1", "swing", 2.2, ("rs_up", "vol1"), None),
+    ("R2 swing 2.2R +rs_up+trend", "swing", 2.2, ("rs_up", "trend"), None),
+    ("R2 swing 2.2R +nifty_up+vol1", "swing", 2.2, ("nifty_up", "vol1"), None),
+    ("R2 swing 3R +rs_up+nifty_up", "swing", 3.0, ("rs_up", "nifty_up"), None),
+    ("R2 atr3 2.2R +rs_up+nifty_up", "atr3", 2.2, ("rs_up", "nifty_up"), None),
 ]
 
 
@@ -424,7 +502,7 @@ def _variant_job(args):
     _memo_instruments()
     S, nifty, sigs, cut = _W["S"], _W["nifty"], _W["sigs"], _W["cut"]
     cfg = size.load_config(None, market="IN")
-    flat = _W.setdefault("flat", flat_volumes(S)) if "vol1" in filters else None
+    flat = _W.setdefault("flat", flat_volumes(S)) if ("vol1" in filters or "vol2" in filters) else None
 
     def ctx_of(s):
         c = {}
@@ -432,6 +510,8 @@ def _variant_job(args):
             c["nifty"] = nifty_up(nifty, s["date"], s["slot"])
         if flat is not None:
             c["vx"] = vol_x(flat, s["sym"], s["date"], s["slot"])
+        if "rs_up" in filters:
+            c["rs"] = rel_strength(S[s["sym"]][s["date"]], nifty, s["date"], s["slot"])
         return c
     D_of = lambda s: S[s["sym"]][s["date"]]
     tr = run_variant(sigs, ctx_of, D_of, size, cfg, stop_rule, target_r, filters, be, entry_mode=entry_mode)
@@ -607,6 +687,7 @@ def main(argv=None):
     s.add_argument("--out", default=SIGNALS)
     s.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     s.add_argument("--limit", type=int, default=0)
+    s.add_argument("--resume", action="store_true", help="append, skipping symbols already in --out")
     r = sub.add_parser("report")
     r.add_argument("--bars", default=BARS)
     r.add_argument("--signals", default=SIGNALS)

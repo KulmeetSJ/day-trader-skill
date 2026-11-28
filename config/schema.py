@@ -2,7 +2,8 @@
 
 Preserves Python 3.8 compatibility and enforces deterministic financial rules:
 - India is paper-only (paper: True, broker: 'paper').
-- Mandatory minimum reward/risk >= 2.0 (cannot be weakened by configuration or strategy).
+- Minimum reward/risk defaults to 2.0; a config may lower it to the 1.0 hard floor, never below
+  (floor lowered from 2.0 on 2026-11-28 for the AI book's quick-profit trading pool).
 - Strict type and range checking for all budget, risk, trading, and analysis parameters.
 """
 
@@ -19,7 +20,8 @@ class ConfigError(ValueError):
 
 
 # Mandatory floors that cannot be weakened
-MANDATORY_MIN_REWARD_RISK = 2.0
+MANDATORY_MIN_REWARD_RISK = 1.0   # hard floor (was 2.0 until 2026-11-28)
+DEFAULT_MIN_REWARD_RISK = 2.0
 MIN_RISK_PCT = 0.05  # minimum 0.05% stop distance to avoid spread whipsaw
 
 # Default configurations for US and IN markets
@@ -222,19 +224,19 @@ def validate_config(raw: Dict[str, Any], market: Optional[str] = None) -> Dict[s
         merged["paper"] = True
         merged["broker"] = "paper"
 
-    # Mandatory Safety 2: Minimum reward/risk must be at least 2.0 (floor)
+    # Mandatory Safety 2: Minimum reward/risk is floored at MANDATORY_MIN_REWARD_RISK (default 2.0)
     raw_rr = merged.get("min_reward_risk")
     if raw_rr is not None:
         try:
             rr_val = float(raw_rr)
         except (ValueError, TypeError):
-            rr_val = MANDATORY_MIN_REWARD_RISK
+            rr_val = DEFAULT_MIN_REWARD_RISK
         if rr_val > 0:
             merged["min_reward_risk"] = max(MANDATORY_MIN_REWARD_RISK, rr_val)
         else:
             merged["min_reward_risk"] = 0.0
     else:
-        merged["min_reward_risk"] = MANDATORY_MIN_REWARD_RISK
+        merged["min_reward_risk"] = DEFAULT_MIN_REWARD_RISK
 
     # Validate numbers and ranges
     if merged.get("budget") is not None:

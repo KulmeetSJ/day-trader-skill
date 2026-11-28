@@ -14,12 +14,15 @@ backtest (scripts/backtest_spreads.py) under both time assumptions:
     buy the call 2 strikes higher, hold to expiry.
   * BANKNIFTY monthly trend spread: 10 trading days before expiry, ~0.20 delta, 2 strikes wide;
     Bull Put if BANKNIFTY is above its 20-day average, else Bear Call.
+  * NIFTY weekly Bull Put (added 2026-11-26): 2 trading days before each weekly expiry, sell the
+    ~0.20-delta put, buy the put 2 strikes lower, hold to expiry. Thinner edge than the monthlies.
 That backtest prices options with a MODEL (Black-Scholes on India VIX), not real past quotes, so
 every alert is labelled MODEL-VALIDATED (paper) and tracked at real chain prices to expiry --
 the ledger is how we find out if the edge is real.
 
-Risk: a spread may lose up to Rs 6,000 per lot (user-approved for spreads only, 2026-11-19), and
-only ONE spread is open at a time (one worst case already exceeds the Rs 5,000 daily limit).
+Risk: a spread may lose up to Rs 6,000 per lot (user-approved for spreads only, 2026-11-19). At most TWO
+spreads are open at a time and one per rule (user-approved 2026-11-26, so the weekly rule doesn't crowd out
+the monthlies): combined worst case ~Rs 12,000, which exceeds the Rs 5,000 daily limit.
 """
 
 import argparse
@@ -47,7 +50,7 @@ LEDGER_CSV = os.path.join(STATE, "options_ledger.csv")
 REPORTS = (os.path.join(STATE, "bt_cache", "spreads_report.json"),
            os.path.join(STATE, "bt_cache", "spreads_report_trading.json"))
 SPREAD_BUDGET = 6000.0
-MAX_OPEN = 1
+MAX_OPEN = 2                 # user-approved 2026-11-26 (was 1); plus one open per rule
 CHECK_AT, TRACK_AT = datetime.time(15, 10), datetime.time(15, 40)
 LABEL = "MODEL-VALIDATED (paper)"
 LEDGER_FIELDS = ("id", "rule", "symbol", "strategy", "side", "expiry", "opened", "short_strike", "long_strike",
@@ -102,7 +105,7 @@ def odds_for(rule, reports=REPORTS):
 def odds_text(o):
     if not o:
         return "no backtest numbers"
-    return ("backtest (model, %d months): wins %.0f%% | avg %+.0f/lot (2023+: %+.0f) | avg loss %+.0f | worst %+.0f | "
+    return ("backtest (model, %d trades): wins %.0f%% | avg %+.0f/lot (2023+: %+.0f) | avg loss %+.0f | worst %+.0f | "
             "worst run %+.0f" % (o["n"], o["win%"], o["avg"], o["holdout_avg"], o["avg_loss"], o["worst"], o["max_dd"]))
 
 
@@ -213,8 +216,11 @@ def check(preview=False, today=None):
         status, reason = "CALL", ""
         if any(r.get("id") == rid for r in ledger):
             status, reason = "DUPLICATE", "already in the ledger"
+        elif any(r.get("rule") == rule["name"] for r in open_rows(ledger)):
+            status, reason = "OPEN_RISK", "this rule already has a spread open"
         elif len(open_rows(ledger)) >= MAX_OPEN:
-            status, reason = "OPEN_RISK", "one spread already open (one worst case exceeds the Rs 5,000 daily limit)"
+            status, reason = "OPEN_RISK", "%d spreads already open (the limit; combined worst case ~Rs %.0f)" % (
+                MAX_OPEN, MAX_OPEN * SPREAD_BUDGET)
         elif capital.ENFORCE:                       # cap reported, not enforced, while testing (capital.py)
             free, cap = capital_free()
             if float(sp["max_loss_inr"]) > free + 1e-6:

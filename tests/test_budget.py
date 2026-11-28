@@ -157,13 +157,20 @@ class PlanRules(unittest.TestCase):
             "market": "IN", "currency": "INR", "exchange": "NSE", "budget": 100000,
             "cash_buffer_pct": 10, "max_position_pct": 75, "max_order_inr": 75000,
             "min_order_inr": 100, "max_loss_per_trade_inr": 2000, "paper": True,
-            "min_reward_risk": 0,
+            "min_reward_risk": 2.0,
         }
         gross_2r = size.size_trade(in_plan, in_cfg, today=TODAY, market="IN")
         self.assertEqual(gross_2r["reward_risk"], 2.0)
         self.assertLess(gross_2r["net_reward_risk"], 2.0)
         self.assertIn("net reward:risk", gross_2r["refusal"])
         self.assertIsNone(size.bracket_order(gross_2r))
+
+        # The quick-profit floor (1R net, AI trading pool) takes the same gross-2R trade.
+        quick = size.size_trade(in_plan, dict(in_cfg, min_reward_risk=1.0), today=TODAY, market="IN")
+        self.assertGreaterEqual(quick["net_reward_risk"], 1.0)
+        self.assertIsNone(quick["refusal"])
+        floored = size.size_trade(dict(in_plan, target=2860.0), dict(in_cfg, min_reward_risk=0), today=TODAY, market="IN")
+        self.assertIn("under your minimum 1,", floored["refusal"])   # 0.5R gross: under the 1R floor
 
         higher_target = size.size_trade(dict(in_plan, target=2930.0), in_cfg, today=TODAY, market="IN")
         self.assertGreaterEqual(higher_target["net_reward_risk"], 2.0)
@@ -196,10 +203,12 @@ class PlanRules(unittest.TestCase):
         self.assertEqual((s["qty"], s["bound_by"]), (10, "position cap"))
 
     def test_a_fresh_higher_price_means_a_bigger_risk(self):
-        s = size.size_trade(plan(), cfg(min_reward_risk=0), price=366.475, today=TODAY)
+        s = size.size_trade(plan(), cfg(min_reward_risk=1.5), price=366.475, today=TODAY)
         self.assertEqual((s["entry"], s["entry_from"], s["risk_per_share"]), (366.48, "price", 8.16))
         self.assertEqual((s["qty"], s["max_loss"]), (6, 48.96))
         self.assertIsNotNone(s["refusal"])
+        # 0 can't switch the gate off: it is floored at 1R (2026-11-28), and 1.15R clears that floor.
+        self.assertIsNone(size.size_trade(plan(), cfg(min_reward_risk=0), price=366.475, today=TODAY)["refusal"])
         s = size.size_trade(plan(), cfg(), price=366.475, today=TODAY)
         self.assertIn("reward:risk 1.15 (target 375.90, entry 366.48, stop 358.32) is under your minimum 2",
                       s["refusal"])

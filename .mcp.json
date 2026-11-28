@@ -2,7 +2,17 @@
   "mcpServers": {
     "day-trader": {
       "command": "python3",
-      "args": ["trader-mcp/server.py"]
+      "args": [
+        "trader-mcp/server.py"
+      ]
+    },
+    "nse-live": {
+      "type": "http",
+      "url": "https://mcp.nseindia.in/cmmkt/mcp"
+    },
+    "nse-history": {
+      "type": "http",
+      "url": "https://mcp.nseindia.in/bhavcopy/cm/mcp"
     }
   }
 }

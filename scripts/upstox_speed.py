@@ -21,10 +21,11 @@ IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 
 PROFILES = {
     "market_watch": {"UPSTOX_MAX_RPS": "5", "UPSTOX_BATCH_WORKERS": "4"},
-    "full_board": {"UPSTOX_MAX_RPS": "2", "UPSTOX_BATCH_WORKERS": "2"},
+    "full_board": {"UPSTOX_MAX_RPS": "1.5", "UPSTOX_BATCH_WORKERS": "2"},   # 2 -> 1.5 (2026-11-28) to fit option_snaps
     "ai_mcp": {"UPSTOX_MAX_RPS": "3", "UPSTOX_BATCH_WORKERS": "2"},
     "equity_calls": {"UPSTOX_MAX_RPS": "3", "UPSTOX_BATCH_WORKERS": "2"},
     "options_watch": {"UPSTOX_MAX_RPS": "2", "UPSTOX_BATCH_WORKERS": "1"},
+    "option_snaps": {"UPSTOX_MAX_RPS": "0.5", "UPSTOX_BATCH_WORKERS": "1"},   # 2 chains / 5 min
 }
 
 

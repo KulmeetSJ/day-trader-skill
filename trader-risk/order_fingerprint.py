@@ -48,17 +48,20 @@ POLICY_DEFAULTS = {
     "supports_multi_session_protection": None,
 }
 
-MINIMUM_REWARD_RISK = Decimal("2.0")
+# Hard floor a config may set (lowered from 2R to 1R on 2026-11-28, user decision: the AI book's trading
+# pool runs a quick-profit style at 1:1 net). The default when nothing valid is configured stays 2R.
+MINIMUM_REWARD_RISK = Decimal("1.0")
+DEFAULT_REWARD_RISK = Decimal("2.0")
 
 
 def effective_minimum_reward_risk(value):
-    """Return the configured minimum without permitting a value below 2R."""
+    """Return the configured minimum without permitting a value below the 1R floor (2R if unset/invalid)."""
     try:
         requested = Decimal(str(value))
     except (InvalidOperation, TypeError, ValueError):
-        return float(MINIMUM_REWARD_RISK)
+        return float(DEFAULT_REWARD_RISK)
     if not requested.is_finite():
-        return float(MINIMUM_REWARD_RISK)
+        return float(DEFAULT_REWARD_RISK)
     return float(max(MINIMUM_REWARD_RISK, requested))
 
 _IDENTITY_KEYS = (

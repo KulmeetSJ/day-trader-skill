@@ -584,7 +584,7 @@ def _effective_min_reward_risk(value):
         return 2.0
     if not requested.is_finite():
         return 2.0
-    return float(max(Decimal("2.0"), requested))
+    return float(max(Decimal("1.0"), requested))  # 1R hard floor (2026-11-28); 2R stays the default
 
 
 def parse_weights(data):

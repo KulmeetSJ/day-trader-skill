@@ -712,11 +712,18 @@ def day_trades(state, today):
     return len(hits), hits
 
 
-def consecutive_losses_streak(state):
-    """Count trailing consecutive loss trades recorded in state."""
+def consecutive_losses_streak(state, today=None):
+    """Count trailing consecutive loss trades recorded in state.
+
+    With `today` (ISO date) the streak resets each session: only trades closed
+    on `today` count, so a cooling-off stop halts the rest of that day and the
+    next session starts fresh. (Without the reset the stop can never clear: it
+    blocks every entry, so no winning trade can ever end the streak.) A record
+    with no date is counted as today's -- fail closed, never silently dropped."""
     trades = [
         r for r in (state or {}).get("orders", [])
-        if r.get("pnl") is not None or r.get("realized_pnl") is not None
+        if (r.get("pnl") is not None or r.get("realized_pnl") is not None)
+        and (today is None or rec_day(r) in ("", str(today)[:10]))
     ]
     streak = 0
     for r in reversed(trades):
@@ -824,7 +831,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
     max_daily_loss = _f(_cfg_money(raw_cfg, c, "max_daily_loss", market))
     max_weekly_loss = _f(_cfg_money(raw_cfg, c, "max_weekly_loss", market))
     max_consec = int(c.get("max_consecutive_losses") or 0)
-    current_loss_streak = consecutive_losses_streak(state)
+    current_loss_streak = consecutive_losses_streak(state, today)
     loss_this_week = weekly_loss_at_risk(state, today)
 
     def fresh(sym):
@@ -1484,7 +1491,8 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                                  "weekly loss limit" % (money(used_w, market=market), money(max_loss, market=market), money(used_w + max_loss, market=market),
                                                         money(max_weekly_loss, market=market)))
             if max_consec > 0 and current_loss_streak >= max_consec:
-                later.append("consecutive losses: %d consecutive losses recorded (limit %d); cooling-off stop active"
+                later.append("consecutive losses: %d consecutive losses recorded today (limit %d); cooling-off stop "
+                             "active for the rest of the session"
                              % (current_loss_streak, max_consec))
             cap_t = int(c.get("max_trades_per_day") or 0)
             if cap_t and len(entries_today) + batch_entries >= cap_t:

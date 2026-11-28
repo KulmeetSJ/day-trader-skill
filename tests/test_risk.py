@@ -212,6 +212,28 @@ class DayTradeChecks(unittest.TestCase):
         yesterday = {"orders": [placed(s, day="2026-10-16") for s in ("AAPL", "AMD", "NVDA")]}
         self.assertEqual(verdicts(check.check([tsla()], cfg(), state=yesterday, now=at(NOW))), ["PASS"])
 
+    def test_consecutive_losses_cool_off_for_the_day_only(self):
+        def loss(sym, day, pnl=-40.0):
+            r = placed(sym, side="sell", day=day, kind="exit", max_loss=None, status="filled")
+            r["pnl"] = pnl
+            return r
+        c = cfg(max_consecutive_losses=3, max_trades_per_day=0, max_daily_loss_usd=0)
+        today = {"orders": [loss(s, TODAY) for s in ("AAPL", "AMD", "NVDA")]}
+        why = reasons(check.check([tsla()], c, state=today, now=at(NOW)))
+        self.assertIn("consecutive losses: 3 consecutive losses recorded today (limit 3)", why)
+        # yesterday's streak does not lock today out (it could never clear: no trade, no win)
+        yesterday = {"orders": [loss(s, "2026-10-16") for s in ("AAPL", "AMD", "NVDA")]}
+        self.assertEqual(verdicts(check.check([tsla()], c, state=yesterday, now=at(NOW))), ["PASS"])
+        # a win today ends today's streak
+        won = {"orders": today["orders"][:2] + [loss("KO", TODAY, pnl=25.0)]}
+        self.assertEqual(verdicts(check.check([tsla()], c, state=won, now=at(NOW))), ["PASS"])
+        # an undated loss counts as today's: fail closed
+        undated = [dict(r) for r in today["orders"]]
+        for r in undated:
+            r.pop("date"); r.pop("at")
+        self.assertEqual(check.consecutive_losses_streak({"orders": undated}, TODAY), 3)
+        self.assertEqual(check.consecutive_losses_streak(yesterday, TODAY), 0)
+
     def test_exits_and_declines_do_not_count_as_trades(self):
         st = {"orders": [placed("AAPL"), placed("AAPL", side="sell", kind="exit", max_loss=None),
                          placed("AMD", status="declined"), placed("NVDA", status="failed")]}

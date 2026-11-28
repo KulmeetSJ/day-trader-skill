@@ -63,7 +63,7 @@ No build step, no package manager, no dependencies to install -- Python 3.8+ sta
 
 **Deterministic engine vs. AI orchestration.** The Python code is the sole source of truth for math, indicators, position sizing, statutory costs, and risk gating -- it is deterministic and unit-tested. Claude (the skill layer / `SKILL.md` prose) handles dialogue, research synthesis, and explanation, and must never invent a number the Python didn't produce or override a `BLOCK`/fail-closed result. Keep this boundary when adding features: new financial logic goes in the Python tool, not in a `SKILL.md`.
 
-**Config resolution precedence** (`config/loader.py` → `config/schema.py`): runtime call overrides → `--config` file or `trader/config.json` → market template (`config/config.in.json` / `config/config.us.json`) → built-in `IN_DEFAULTS`/`US_DEFAULTS` in `config/schema.py`. Every loaded config gets a `_provenance` block (source, market, SHA-256 config hash, timestamp) -- changing any risk parameter changes this hash and invalidates prior order fingerprints. Hard-locked rules enforced in `schema.py` validation (not just convention): `paper: true` for `market: "IN"`, `min_reward_risk` floored at 2.0.
+**Config resolution precedence** (`config/loader.py` → `config/schema.py`): runtime call overrides → `--config` file or `trader/config.json` → market template (`config/config.in.json` / `config/config.us.json`) → built-in `IN_DEFAULTS`/`US_DEFAULTS` in `config/schema.py`. Every loaded config gets a `_provenance` block (source, market, SHA-256 config hash, timestamp) -- changing any risk parameter changes this hash and invalidates prior order fingerprints. Hard-locked rules enforced in `schema.py` validation (not just convention): `paper: true` for `market: "IN"`, `min_reward_risk` floored at 1.0 (default 2.0; the floor was 2.0 until 2026-11-28, lowered by user decision for the AI book's quick-profit trading pool -- same floor in `order_fingerprint.py` x3 and `size.py`).
 
 **Provider-agnostic market data** (`trader-alerts/data_in.py`): all skills consume a `MarketDataProvider` interface (`get_quote`, `get_historical_data`, `get_intraday_data`, `get_option_chain`, `get_market_status`, ...) rather than binding to one vendor's schema. Providers: `yahoo` (default, no auth, `DELAYED` 15m), `upstox` (optional, read-only, needs `UPSTOX_ANALYTICS_TOKEN`), `offline`/`simulated` (fixtures/tests). Every payload is tagged with a `data_status`/`tier` (`CURRENT`, `DELAYED`, `HISTORICAL`, `FIXTURE`, `SIMULATED`, `UNAVAILABLE`) -- never fabricate or silently upgrade a tier. Add a new provider by subclassing `MarketDataProvider` and calling `data_in.register_provider(name, cls)`; existing skills pick it up through `INDIA_MARKET_DATA_PROVIDER` without changes.
 
@@ -124,11 +124,30 @@ The user's goal: an MCP server where the AI, not fixed rules, analyses and decid
   `mcp__day-trader` tools allowed) on new intraday alerts (at once, even inside the 10-min gap), setups
   refused just under the gate (net R:R >= 1.8; hourly at most, never into runs kept for the reviews still
   ahead), a new spread call, a new multi-day scan, and reviews at 09:35/11:00/13:30/15:50; max 16 runs/day.
-  Since 2026-11-20 (user: "see how many of the bot's trades go right") the prompt tells the AI to TAKE every
-  watcher alert that passes trader-risk unless it names a concrete, checkable reason to skip; on that day
-  it passed on all 3 alerts ("too late") that closed +Rs 2,271, and the old every-25-refusals trigger spent
-  10 of 16 runs and starved the 15:50 review.
+  2026-11-20..26 the prompt told the AI to TAKE every watcher alert that passed trader-risk; result: 36
+  alerts lost Rs 9,689 net, so since 2026-11-26 alerts are LEADS again -- the AI takes one only if it can
+  name what makes it better than the average alert.
+  trader-risk's consecutive-loss cooling-off counts TODAY's closed trades only (it used to never reset:
+  it blocked every entry, so no win could ever clear it -- the pool was locked all of 2026-11-26).
   `trigger --reason "..."` is the hook for any external API/webhook; `show` prints the account.
+- QUICK-PROFIT trading pool (user decision 2026-11-28, after a friend's paper bot booked Rs 4-5k/day on
+  Rs 1L): `book.py` `TRADING_MIN_RR = 1.0` -- trading-pool equity and option buys need net R:R >= 1.0 after
+  charges (passed to the options worker as `--min-rr`); the investing pool and the rule watchers keep 2.0.
+  The prompt tells the AI to re-plan leads to realistic intraday targets, book profit early with
+  close_position, check NIFTY/BANKNIFTY option buys, and aim for 1-3 trades a day. Per-trade/daily loss,
+  trades/day, long-only, paper-only unchanged. Not backtested: the 1y intraday research says fixed setups
+  have no edge at 2.2R either; judge it by the journal.
+- NIFTY-up rule (2026-11-28, `book.py` `NIFTY_UP_REQUIRED`): trading-pool stock longs need the last completed
+  NIFTY 5m close above the session open and the 5m EMA20, else `NIFTY_FILTER` refusal (fails closed without
+  bars). 6-month replay (scratch harness over bt_cache signals_1y, May 28..Nov 26 2026, swing stop, 1.2R,
+  1.0 gate, 3/day): unfiltered -Rs 40.9k, NIFTY-up -Rs 2.7k (+Rs 17k before Rs 19.7k charges); a 1.0R target
+  never passes the 1.0 net gate; a minimum position risk (Rs 800-1,500) made it WORSE (-16.7k..-32k).
+- `option_snapshots.py run` (daily_start job, 0.5 req/s): nearest-expiry NIFTY/BANKNIFTY chains every 5 min,
+  +/-20 strikes, to `trader/state/option_snaps/YYYY-MM-DD.jsonl` -- our own intraday option history so
+  option buys can be replayed later (no historical intraday option data otherwise).
+- NSE's official MCP servers (read-only, no key) are in `.mcp.json` and allowed for the AI: `nse-live`
+  (live quotes/indices/movers, 1-5 min refresh) and `nse-history` (bhavcopy daily OHLCV, breadth, VIX).
+  No F&O / option chain / intraday bars -- Upstox stays the data source; these are context only.
 - The AI can't override a BLOCK, change a limit, short, sell naked options, or move a stop after entry.
   Going live would need the user's explicit decision AND a broker with an order API (Upstox is read-only).
 
@@ -145,9 +164,10 @@ The user's goal: an MCP server where the AI, not fixed rules, analyses and decid
   hold; labelled CALL only if the setup passed the 10y backtest -- none does, so all are RESEARCH. Its paper
   ledger (`equity_ledger.csv`) takes ideas while open risk <= Rs 5,000 and the investing pool has room.
 - `options_watch.py` + `trader-options/positional.py`: NIFTY monthly Bear Call / BANKNIFTY trend credit
-  spreads (the only backtest variants that passed, on a Black-Scholes-on-VIX MODEL); Rs 6,000/lot spread
-  budget (user-approved, spreads only), one open at a time, trading-pool capital cap; ledger
-  `options_ledger.csv` tracked at real chain prices.
+  spreads, plus (2026-11-26) a NIFTY weekly Bull Put (2 sessions before each weekly expiry, d0.20, 2 strikes
+  wide; thinner edge) -- the variants that passed under both time bases, on a Black-Scholes-on-VIX MODEL;
+  Rs 6,000/lot spread budget (user-approved, spreads only), at most 2 open and 1 per rule (user, 2026-11-26),
+  trading-pool capital cap; ledger `options_ledger.csv` tracked at real chain prices.
 - Speed (2026-11-20, cycles were ~290s and skipped every other candle; now ~50s): `market_watch.py` sets
   `UPSTOX_BATCH_WORKERS=4`, `UPSTOX_MAX_RPS=5` and `UPSTOX_HIST_CACHE_DIR` for itself and its children.
   `data_in.UpstoxMarketDataProvider` then fetches batches in parallel under a shared request-rate cap
@@ -162,12 +182,20 @@ The user's goal: an MCP server where the AI, not fixed rules, analyses and decid
 
 **Research findings (don't re-derive; re-run the harness before changing a default):**
 - `backtest_intraday.py` (37 NIFTY200 sessions): fixed intraday setups are ~break-even before charges;
-  charges cost 0.2-0.5R/trade. The 2.0 net R:R gate refuses most signals (tight stops on a Rs 75k position
+  charges cost 0.2-0.5R/trade. 1-year re-run 2026-11-27 (150 NIFTY200 symbols, 239 sessions, 47 variants incl.
+  volume/RS/time-of-day/single-setup filters, report in bt_cache/report_1y.txt): NO variant is positive at portfolio
+  level on both design and holdout; the live swing stop + 2.2R plan is -0.06R/-0.05R per trade. The 2.0 net R:R gate refuses most signals (tight stops on a Rs 75k position
   cap make Rs ~74 charges ~20% of risk) and the refused ones averaged -0.24R -- refusals aren't missed money.
 - `backtest_swing.py` (10y daily): no chart formation / RS / scanner daily setup beats random entries after
   charges at 10-60 day holds.
 - `backtest_spreads.py`: only monthly NIFTY bear calls / BANKNIFTY trend spreads pass, ~Rs 100-350/lot/month
-  with ~Rs 5-6k worst month -- model-validated only.
+  with ~Rs 5-6k worst month -- model-validated only. SUPERSEDED 2026-11-27 by real prices:
+  `backtest_spreads_real.py` (NSE F&O bhavcopy closes, 1,916 sessions 2019-02..2026-11, real expiries) --
+  all 3 live rules and the weekly bear call LOSE (avg -Rs 50..-640/lot/trade, 79-86% wins vs ~88% needed:
+  a d0.20 2-strike spread collects ~Rs 12 on ~Rs 88 risk; the VIX-priced model overstated credits). A 648-variant
+  grid (delta, width, days, side, 2x stop) found 2/324 distinct passers, both 4-strike (~Rs 13k/lot, over the
+  Rs 6k budget), +Rs 30-75/trade, neighbours negative: multiple-testing noise, not an edge.
+  Upstox expired-instrument data needs the Plus plan (UDAPI1149).
 - Options gate fix (2026-11-19): `trader-options` gated buys on T1 = the underlying's 1R target, which can
   never reach 2.0 net R:R, so every BUY_CE/BUY_PE was rejected. Default is now `target_rr_gate="T2"`.
 - `--now` replays judge instrument-cache freshness on the replayed date (trader-exit plan, trader-broker

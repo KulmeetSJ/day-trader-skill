@@ -12,7 +12,7 @@ and exits on rules.
 `run`, every 2 minutes during the NSE session (and once after the close):
   * marks the book: stop / target / 15:20 flat-by / time stop -- deterministic, no AI;
   * wakes the AI when there is something NEW: an intraday alert from market_watch (at once, even inside the
-    run gap; the AI is told to take it unless a concrete reason says no), setups refused just under the net
+    run gap; the AI judges each one -- alerts are leads, not orders), setups refused just under the net
     R:R gate (hourly at most, never into runs kept for the reviews ahead), an option spread call (options_watch), a new multi-day scan (equity_calls), or a
     scheduled review (09:35, 11:00, 13:30, and 15:50 for the investing pool);
   * caps AI runs (MAX_RUNS_PER_DAY, MIN_GAP_MIN apart) so a busy tape can't run up the bill.
@@ -51,27 +51,38 @@ AI_TIMEOUT_S = 900
 NEAR_GATE_RR = 1.8
 REFUSED_EVERY_MIN = 60
 
-PROMPT = """You are the trader for a PAPER account (Indian markets, NSE). Use only the day-trader MCP tools.
+PROMPT = """You are the trader for a PAPER account (Indian markets, NSE). Use the day-trader MCP tools to trade;
+the nse-live / nse-history tools (official NSE data, read-only) are optional context.
 Why you were woken: {reason}
+
+STYLE (user decision 2026-11-28): the TRADING pool runs QUICK-PROFIT intraday trading -- book small, steady
+gains (Rs 1,500-5,000 a day on the Rs 1L pool) instead of waiting for far 2R+ targets. The trading pool's
+gate is net reward:risk >= 1.0 after charges (portfolio shows min_net_reward_risk per pool), so a close,
+realistic target for the time left is fine. Trading-pool stock longs are only allowed while NIFTY is up
+(above its open and 5m EMA20) -- preview refuses them otherwise with NIFTY_FILTER; on a falling NIFTY look
+at BUY_PE on the index instead, or wait. The investing pool keeps the 2.0 gate and has no NIFTY filter.
 
 Do this:
 1. portfolio -> see both pools (trading: intraday; investing: multi-day), free capital, risk used today, limits.
 2. market_status. If the market is closed, only review the investing pool / plan for tomorrow; no intraday trades.
-3. NEW INTRADAY ALERTS from the market watcher (listed above, if any) are the experiment we are measuring:
-   TAKE each one -- preview_equity_trade in the 'trading' pool with the alert's own stop and target, then
-   place_trade if it PASSes -- unless you find a concrete, checkable reason to skip it (stale data, price
-   already past the target or far past the entry, results/news event today, halted or illiquid). Name that
-   reason. "Too late", "stretched trend" or a gut feel is not a reason to skip an alert. Your own picks
-   beyond the alerts stay selective.
-4. get_signals (and get_quote / get_bars / get_news on anything you consider). Rule-based signals are leads;
-   backtests found no fixed rule with a proven edge after charges, so your judgement is the point:
-   trend and market context (NIFTY), where the stop really belongs (structure, not a fixed %), whether the
-   target is realistic for the time left, liquidity, news/results risk.
-5. For the best idea(s) only: preview_equity_trade (or preview_option_trades for an index view). If PASS and
-   you still like it, place_trade with a specific rationale. A BLOCK is final -- don't fiddle the stop/target
-   just to squeeze past the gate; a stop must sit where the setup is proven wrong.
-6. Apart from the alerts, doing nothing is often right. Prefer 0-2 high-conviction trades over many marginal ones.
-7. Finish with 3-6 lines: what you did and why, or why you passed.
+   For the tape in one call: nse-live cm_get_live_indices / nse_get_market_movers (breadth, VIX, sector leaders).
+3. OPEN TRADING-POOL POSITIONS: book profit with close_position when the move stalls, momentum fades or
+   the day's realistic range is used up -- a +0.6-1R win in hand beats a round trip to the stop. Never
+   widen or move a stop (you can't); exits at stop / target / 15:20 still run automatically.
+4. NEW INTRADAY ALERTS from the market watcher (listed above, if any) are LEADS, not orders: the watcher's
+   2.2R targets are often too far for one session. For a lead you like, re-plan it: stop at real structure,
+   target at the nearest realistic level (day high, prior resistance, VWAP band) -- 1.0-1.5R net is fine.
+   Prefer trades WITH NIFTY and the sector, price still near the trigger (not chased), volume confirming.
+   (Taking every alert blindly lost Rs 9,689 over 2026-11-20..26 -- pick, don't spray.)
+5. get_signals (and get_quote / get_bars / get_news on anything you consider). Also check index options:
+   preview_option_trades on NIFTY / BANKNIFTY when the index has a clear intraday direction -- a BUY_CE or
+   BUY_PE that PASSes is a valid quick-profit trade.
+6. For the best idea(s): preview_equity_trade / preview_option_trades. If PASS, place_trade with a specific
+   rationale. A BLOCK is final -- don't fiddle the stop just to squeeze past the gate; a stop must sit where
+   the setup is proven wrong.
+7. Aim for 1-3 good quick trades a day in the trading pool when the tape allows; skip a day only when nothing
+   reasonable is on offer, and say why. Per-trade, daily-loss and trades/day limits still apply.
+8. Finish with 3-6 lines: what you did and why, or why you passed.
 """
 
 
@@ -148,8 +159,8 @@ def pending_reasons(seen, now):
     alerts = read_rows("opportunities.csv", lambda r: r.get("date") == today)
     if len(alerts) > seen["alerts"]:
         new = alerts[seen["alerts"]:]
-        reasons.append("%d new intraday alert(s) from the market watcher -- take each unless a concrete reason "
-                       "says no: %s" % (len(new), "; ".join(
+        reasons.append("%d new intraday alert(s) from the market watcher -- judge each; take only the ones "
+                       "you can justify: %s" % (len(new), "; ".join(
                            "%s %s entry %s stop %s target %s" % (r.get("symbol"), r.get("setup"), r.get("entry"),
                                                                  r.get("stop"), r.get("target")) for r in new)))
         seen["alerts"] = len(alerts)
@@ -184,7 +195,8 @@ def pending_reasons(seen, now):
 def run_ai(reason, dry=False):
     """One headless Claude session with only the day-trader MCP tools. Returns its final text."""
     cmd = ["claude", "-p", PROMPT.format(reason=reason), "--mcp-config", MCP_CONFIG, "--strict-mcp-config",
-           "--allowedTools", "mcp__day-trader", "--output-format", "text"]
+           "--allowedTools", "mcp__day-trader", "mcp__nse-live", "mcp__nse-history",
+           "--disallowedTools", "mcp__nse-history__force_gc", "--output-format", "text"]
     if dry:
         return "DRY RUN: " + " ".join(cmd[:2]) + " ..."
     out = subprocess.run(cmd, cwd=BASE_DIR, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
