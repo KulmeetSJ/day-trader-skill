@@ -75,7 +75,24 @@ class TestPhoneAlerts(unittest.TestCase):
         self.assertNotIn("OLD", text)
         self.assertIsNone(self.n.check(self.bk, self.t))                     # nothing new
 
+    def test_leads_not_sent_since_council_review(self):
+        self.n.check(self.bk, self.t)
+        self.leads("INFY")
+        self.assertIsNone(self.n.check(self.bk, self.t))                     # SEND_LEADS off (2026-12-01)
+
+    def test_shadow_and_basket_events_are_labelled(self):
+        self.n.check(self.bk, self.t)
+        self.bk.journal += [{"event": "SHADOW_OPEN", "symbol": "TCS", "pool": "trading", "entry": 1, "stop": 0.5,
+                             "target": 2, "p_win": 0.4},
+                            {"event": "OPEN", "source": "rule", "symbol": "INFY", "pool": "investing", "qty": 5,
+                             "entry": 1500, "stop": 1275, "target": 2025, "rationale": "Momentum basket."}]
+        text = self.n.check(self.bk, self.t)
+        self.assertIn("AI SHADOW (not filled) TCS", text)
+        self.assertIn("BASKET BUY INFY", text)
+
     def test_leads_only_while_nifty_up_and_fail_closed(self):
+        self.addCleanup(setattr, pa, "SEND_LEADS", pa.SEND_LEADS)
+        pa.SEND_LEADS = True
         self.n.check(self.bk, self.t)
         self.leads("INFY")
         self.bk.up = False

@@ -553,7 +553,7 @@ def rule_stop(rule, oh, ol, entry, long):
     return cents_away(entry * (1 - frac) if long else entry * (1 + frac), long)
 
 
-def simulate_exit(D, start, last, entry, stop, target, side="buy", breakeven_r=None):
+def simulate_exit(D, start, last, entry, stop, target, side="buy", breakeven_r=None, fills="ideal", tick=0.05):
     """Walk bars D[start..last] (a list or {slot: bar}) for one trade.
 
     Each bar checks the stop before the target, so a bar that touches both counts
@@ -561,8 +561,17 @@ def simulate_exit(D, start, last, entry, stop, target, side="buy", breakeven_r=N
     breakeven_r, once a bar's high reaches entry + breakeven_r x risk the stop moves
     to the entry from the NEXT bar on (no intrabar look-ahead). Returns
     (outcome, exit_price, exit_slot), outcome one of "target", "stop",
-    "breakeven" or "close" (still open at the `last` bar's close)."""
+    "breakeven" or "close" (still open at the `last` bar's close).
+
+    fills="ideal" (default) exits exactly at the stop/target. fills="live" matches the AI paper book
+    (trader-mcp/book.py): a stop exits at min(stop, bar open) - 1 tick (gap-through), a target at
+    target - 1 tick, and a "close" at the close - 1 tick (longs; mirrored for shorts). The caller adds the
+    entry's +1 tick. Research only -- the default is unchanged."""
     long = side == "buy"
+    live = fills == "live"
+    if fills not in ("ideal", "live"):
+        raise ValueError("fills must be 'ideal' or 'live'")
+    slip = -tick if long else tick
     risk = (entry - stop) if long else (stop - entry)
     cur = stop
     moved = False
@@ -571,15 +580,22 @@ def simulate_exit(D, start, last, entry, stop, target, side="buy", breakeven_r=N
         if b is None:
             continue
         if (b["l"] <= cur) if long else (b["h"] >= cur):
-            return ("breakeven" if moved else "stop"), cur, i
+            px = cur
+            if live:
+                o = b.get("o")
+                if o is not None:
+                    px = min(cur, o) if long else max(cur, o)
+                px = round(px + slip, 2)
+            return ("breakeven" if moved else "stop"), px, i
         if (b["h"] >= target) if long else (b["l"] <= target):
-            return "target", target, i
+            return "target", (round(target + slip, 2) if live else target), i
         if breakeven_r is not None and not moved and risk > 0:
             trig = entry + breakeven_r * risk if long else entry - breakeven_r * risk
             if (b["h"] >= trig) if long else (b["l"] <= trig):
                 cur, moved = entry, True
     lb = D[last] if not isinstance(D, dict) else D.get(last)
-    return "close", (lb["c"] if lb else entry), last
+    px = lb["c"] if lb else entry
+    return "close", (round(px + slip, 2) if (live and lb) else px), last
 
 
 def history_replay(sessions, rule, last, side="buy"):

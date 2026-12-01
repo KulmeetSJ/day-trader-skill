@@ -339,7 +339,7 @@ def flat_volumes(S):
 
 
 def run_variant(sigs, ctx_of, D_of, size_mod, cfg, stop_rule, target_r, filters, breakeven_r=None, cash=100000.0,
-                entry_mode="trigger"):
+                entry_mode="trigger", fills="live"):
     """entry_mode "trigger": fill at the trigger bar's close (an on-time alert).
     entry_mode "next": fill at the NEXT bar's close -- what you get when the alert arrives one
     candle late, as the live watcher's were on 2026-11-18; stop is recomputed at that bar."""
@@ -371,8 +371,13 @@ def run_variant(sigs, ctx_of, D_of, size_mod, cfg, stop_rule, target_r, filters,
         if r.get("refusal") or not q or nrr is None or nrr < 2.0:
             continue
         import timemachine
+        # fills="live" (default since 2026-12-01): same fills as the AI paper book -- entry +1 tick, stop at
+        # min(stop, open) -1 tick, target -1 tick, flat at the close -1 tick. The 6-month NIFTY-up replay went
+        # from -Rs 2.8k (ideal fills) to -Rs 8.0k with these fills (council developer replay).
+        if fills == "live":
+            e = round(e + 0.05, 2)
         oc, px, _ = timemachine.simulate_exit(D, s["slot"] + 1, FLAT_SLOT, e, r["stop"], r["target"], "buy",
-                                              breakeven_r=breakeven_r)
+                                              breakeven_r=breakeven_r, fills=fills)
         risk = e - r["stop"]
         chg = (r.get("transaction_costs") or {}).get("total") or 0.0
         pnl = q * (px - e) - chg

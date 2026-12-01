@@ -25,17 +25,15 @@ PROTOCOL = "2024-11-05"
 STATE = os.path.join(BASE_DIR, "trader", "state")
 
 INSTRUCTIONS = (
-    "Paper trading desk for Indian equities and index options (NSE). You are the trader: research with the "
-    "read tools, then trade with preview_* -> place_trade. Two separate pools of Rs 1,00,000: 'trading' "
-    "(intraday, flat by 15:20) and 'investing' (multi-day); during this testing stage the pool cap is reported "
-    "but does not refuse trades (each trade is sized as if its pool were empty). Every trade is sized by the budget engine and must "
-    "PASS trader-risk (Rs 2,000 max loss per trade, Rs 5,000 risk at stops per day per pool, 3 entries/day, "
-    "net reward:risk after charges >= 1.0 in the trading pool (quick-profit intraday style) and >= 2.0 in the "
-    "investing pool, long only, no entries after 15:00). You cannot override a BLOCK -- pick another trade. "
-    "Trading-pool stock longs only while NIFTY is up (NIFTY_FILTER). "
-    "Book profit early with close_position when a move stalls. Exits at stop, "
-    "target, 15:20 flat-by and the time stop are automatic. Always give a specific rationale; it is scored "
-    "against the outcome.")
+    "Paper trading desk for Indian equities and index options (NSE). Since 2026-12-01 (council review: no "
+    "intraday or option-buy edge after charges) live paper entries are PAUSED for the AI: intraday stock longs "
+    "and option buys refuse with TRADING_POOL_PAUSED, and the 'investing' pool is run by a rules-based monthly "
+    "momentum basket (INVESTING_RULES_ONLY). The AI records its ideas with shadow_trade (live price + 1 tick, a "
+    "stop, a target, p_win and a rationale): they are walked with the real exit rules and scored after charges, "
+    "and shadow_stats shows whether the AI beats the base rate. Trading resumes only on evidence. Limits that "
+    "still apply to every trade: Rs 2,000 max loss per trade, Rs 5,000 risk at stops per day per pool, 3 "
+    "entries/day, long only, no entries after 15:00. You cannot override a BLOCK. close_position remains for "
+    "open positions; exits at stop, target, 15:20 flat-by and the time stop are automatic.")
 
 
 def _rows(path, n=None, where=None):
@@ -136,6 +134,16 @@ def t_mark(a):
     return _book().mark()
 
 
+def t_shadow(a):
+    return _book().shadow_trade(a["pool"], a["symbol"], a["stop"], a["target"], a.get("p_win"), a.get("rationale"),
+                                base_rate=a.get("base_rate"))
+
+
+def t_shadow_stats(a):
+    bk = _book()
+    return {"shadow": bk.shadow_stats(a.get("pool")), "real": bk.journal_stats(a.get("pool"))}
+
+
 def _s(props, req=()):
     return {"type": "object", "properties": props, "required": list(req), "additionalProperties": False}
 
@@ -172,6 +180,16 @@ TOOLS = [
      _s({"position_id": S, "reason": S}, ["position_id", "reason"]), t_close),
     ("mark_positions", "Mark open positions to market and apply the automatic exits (stop, target, 15:20 "
      "flat-by, time stop).", _s({}), t_mark),
+    ("shadow_trade", "Record a trade you WOULD take (long only) without filling it: entry = live price + 1 tick; "
+     "walked with the real exit rules (stop first, target, 15:20 flat-by) and scored after charges at a Rs 2,000-"
+     "risk size. p_win = your probability (0-1) it ends with a net profit; base_rate = the evidence you used for "
+     "it. Same 09:15-15:00 window and 3/day/pool limit as real entries.",
+     _s({"pool": {"type": "string", "enum": ["trading", "investing"]}, "symbol": S, "stop": N, "target": N,
+         "p_win": N, "rationale": S, "base_rate": S}, ["pool", "symbol", "stop", "target", "p_win", "rationale"]),
+     t_shadow),
+    ("shadow_stats", "Your record: shadow trades (net R and Rs after charges, hit rate, Brier score of your "
+     "p_win vs the base rate) and the real filled trades per pool.",
+     _s({"pool": {"type": "string", "enum": ["trading", "investing"]}}), t_shadow_stats),
 ]
 BY_NAME = {t[0]: t for t in TOOLS}
 

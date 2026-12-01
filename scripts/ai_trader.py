@@ -9,13 +9,13 @@ and exits on rules.
     python3 scripts/ai_trader.py mark                 # apply automatic exits now (no AI)
     python3 scripts/ai_trader.py show                 # the AI paper account
 
-`run`, every 2 minutes during the NSE session (and once after the close):
-  * marks the book: stop / target / 15:20 flat-by / time stop -- deterministic, no AI;
-  * wakes the AI when there is something NEW: an intraday alert from market_watch (at once, even inside the
-    run gap; the AI judges each one -- alerts are leads, not orders), setups refused just under the net
-    R:R gate (hourly at most, never into runs kept for the reviews ahead), an option spread call (options_watch), a new multi-day scan (equity_calls), or a
-    scheduled review (09:35, 11:00, 13:30, and 15:50 for the investing pool);
-  * caps AI runs (MAX_RUNS_PER_DAY, MIN_GAP_MIN apart) so a busy tape can't run up the bill.
+`run` (council review 2026-12-01: live AI entries are PAUSED; the AI decides in SHADOW mode):
+  * a mark thread applies the automatic exits every MARK_SECONDS in session -- stop / target / 15:20 flat-by /
+    time stop / the momentum basket's stops -- deterministic, no AI, and never stalled by a long AI run;
+  * wakes the AI when there is something to decide: the watcher's intraday alerts (batched until
+    ALERT_BATCH_AT so the 09:30 rush is ONE decision, then at once), an open position needing management
+    (NIFTY crosses its open, or a position reaches +/-0.5R), or a scheduled review (09:50, 11:00, 13:30, 15:50);
+  * caps AI runs (MAX_RUNS_PER_DAY, MIN_GAP_MIN apart).
 
     nohup caffeinate -i python3 scripts/ai_trader.py run >> trader/state/ai_trader.log 2>&1 &
 """
@@ -27,6 +27,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -40,51 +41,48 @@ IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 STATE = os.path.join(BASE_DIR, "trader", "state")
 MCP_CONFIG = os.path.join(BASE_DIR, ".mcp.json")
 SEEN_PATH = os.path.join(STATE, "ai_trader_seen.json")
-REVIEWS = (datetime.time(9, 35), datetime.time(11, 0), datetime.time(13, 30), datetime.time(15, 50))
+REVIEWS = (datetime.time(9, 50), datetime.time(11, 0), datetime.time(13, 30), datetime.time(15, 50))
 OPEN, CLOSE = datetime.time(9, 15), datetime.time(15, 30)
 POLL_SECONDS = 120
-MAX_RUNS_PER_DAY = 16
+MARK_SECONDS = 60
+MAX_RUNS_PER_DAY = 10
 MIN_GAP_MIN = 10
 AI_TIMEOUT_S = 900
-# Refused setups (2026-11-20 change): waking on every 25 refusals burned 10 of 16 runs on setups the AI
-# always passed (net R:R 1.2-1.9 after charges) and starved the 15:50 review. Now only NEAR-GATE refusals
-# (long, net R:R >= NEAR_GATE_RR) wake it, at most once per REFUSED_EVERY_MIN, and never into the runs kept
-# for the scheduled reviews still ahead.
-NEAR_GATE_RR = 1.8
-REFUSED_EVERY_MIN = 60
+# 2026-12-01: the 09:30-09:35 alert rush made 3 entries in 10 minutes -- one bet on NIFTY. Alerts before this
+# time are held and judged together in ONE run.
+ALERT_BATCH_AT = datetime.time(9, 50)
+MANAGE_R = 0.5          # wake to manage an open position once it reaches +/- this many R
 
-PROMPT = """You are the trader for a PAPER account (Indian markets, NSE). Use the day-trader MCP tools to trade;
-the nse-live / nse-history tools (official NSE data, read-only) are optional context.
+PROMPT = """You are the decision-maker for a PAPER account (Indian markets, NSE), using the day-trader MCP tools
+(nse-live / nse-history are optional read-only context).
 Why you were woken: {reason}
 
-STYLE (user decision 2026-11-28): the TRADING pool runs QUICK-PROFIT intraday trading -- book small, steady
-gains (Rs 1,500-5,000 a day on the Rs 1L pool) instead of waiting for far 2R+ targets. The trading pool's
-gate is net reward:risk >= 1.0 after charges (portfolio shows min_net_reward_risk per pool), so a close,
-realistic target for the time left is fine. Trading-pool stock longs are only allowed while NIFTY is up
-(above its open and 5m EMA20) -- preview refuses them otherwise with NIFTY_FILTER; on a falling NIFTY look
-at BUY_PE on the index instead, or wait. The investing pool keeps the 2.0 gate and has no NIFTY filter.
+YOUR RECORD SO FAR (read it first):
+{stats}
 
-Do this:
-1. portfolio -> see both pools (trading: intraday; investing: multi-day), free capital, risk used today, limits.
-2. market_status. If the market is closed, only review the investing pool / plan for tomorrow; no intraday trades.
-   For the tape in one call: nse-live cm_get_live_indices / nse_get_market_movers (breadth, VIX, sector leaders).
-3. OPEN TRADING-POOL POSITIONS: book profit with close_position when the move stalls, momentum fades or
-   the day's realistic range is used up -- a +0.6-1R win in hand beats a round trip to the stop. Never
-   widen or move a stop (you can't); exits at stop / target / 15:20 still run automatically.
-4. NEW INTRADAY ALERTS from the market watcher (listed above, if any) are LEADS, not orders: the watcher's
-   2.2R targets are often too far for one session. For a lead you like, re-plan it: stop at real structure,
-   target at the nearest realistic level (day high, prior resistance, VWAP band) -- 1.0-1.5R net is fine.
-   Prefer trades WITH NIFTY and the sector, price still near the trigger (not chased), volume confirming.
-   (Taking every alert blindly lost Rs 9,689 over 2026-11-20..26 -- pick, don't spray.)
-5. get_signals (and get_quote / get_bars / get_news on anything you consider). Also check index options:
-   preview_option_trades on NIFTY / BANKNIFTY when the index has a clear intraday direction -- a BUY_CE or
-   BUY_PE that PASSes is a valid quick-profit trade.
-6. For the best idea(s): preview_equity_trade / preview_option_trades. If PASS, place_trade with a specific
-   rationale. A BLOCK is final -- don't fiddle the stop just to squeeze past the gate; a stop must sit where
-   the setup is proven wrong.
-7. Aim for 1-3 good quick trades a day in the trading pool when the tape allows; skip a day only when nothing
-   reasonable is on offer, and say why. Per-trade, daily-loss and trades/day limits still apply.
-8. Finish with 3-6 lines: what you did and why, or why you passed.
+STATUS (council review 2026-12-01, user approved): live AI entries are PAUSED. Evidence: NIFTY and 94% of
+NIFTY200 drift DOWN from open to close on average (equity returns are earned overnight); the watcher's setups
+beat random picks but gross ~Rs 55/trade vs ~Rs 73 charges; a book-faithful 1-year replay of the quick-profit
+plan lost Rs 9.5k; no time-of-day / gap / NIFTY / 1-trade-a-day filter survived a holdout; option buys don't fit
+a Rs 2,000 stop. The investing pool is run by a rules-based momentum basket, not by you.
+
+YOUR JOB NOW: prove (or disprove) that your judgement adds value, using shadow_trade. A shadow trade fills at the
+live price + 1 tick, is walked with the real exit rules and scored after charges. You are judged over >= 100
+shadow trades on: average net R > 0 AND a Brier score of your p_win below the base rate's.
+
+Rules:
+1. The DEFAULT is NO TRADE. The average alert loses money after charges. Record a shadow trade only when you can
+   name the specific evidence that makes THIS one better than the average alert -- and give p_win honestly
+   (the base rate for watcher alerts is roughly 0.35-0.40 net-profitable; say what moves you off it).
+2. No daily rupee target and no trade quota. Zero trades is a fine day. Never several longs on the same NIFTY
+   move: they are one bet, not three.
+3. Plan each shadow trade like a real one: stop where the setup is proven wrong, a realistic intraday target
+   (trading pool, flat by 15:20) or a multi-day one (investing pool). No entries after 15:00.
+4. Open real positions (if any): manage them with close_position only for a stated reason; stops, targets,
+   15:20 flat-by and time stops run automatically. You can't widen or move a stop.
+5. preview_equity_trade / preview_option_trades will refuse (TRADING_POOL_PAUSED / INVESTING_RULES_ONLY) --
+   don't retry them.
+6. Finish with 3-6 lines: what you recorded and why (with p_win), or why you passed.
 """
 
 
@@ -105,9 +103,9 @@ def load_seen():
         s = {}
     today = now_ist().strftime("%Y-%m-%d")
     if s.get("date") != today:
-        s = {"date": today, "alerts": 0, "refused": 0, "refused_at": None, "spread_calls": 0,
-             "scan_date": s.get("scan_date"), "reviews": [], "runs": 0, "last_run": None}
-    s.setdefault("refused_at", None)
+        s = {"date": today, "alerts": 0, "reviews": [], "runs": 0, "last_run": None, "managed": [],
+             "nifty_side": None}
+    s.setdefault("managed", [])
     return s
 
 
@@ -116,22 +114,6 @@ def save_seen(s):
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(s, fh)
     os.replace(tmp, SEEN_PATH)
-
-
-def count_rows(name, where):
-    path = os.path.join(STATE, name)
-    if not os.path.exists(path):
-        return 0
-    with open(path, encoding="utf-8", newline="") as fh:
-        return sum(1 for r in csv.DictReader(fh) if where(r))
-
-
-def latest_scan_date():
-    path = os.path.join(STATE, "equity_calls.csv")
-    if not os.path.exists(path):
-        return None
-    with open(path, encoding="utf-8", newline="") as fh:
-        return max((r.get("scan_date") or "" for r in csv.DictReader(fh)), default=None)
 
 
 def read_rows(name, where):
@@ -154,38 +136,21 @@ def reviews_left(seen, now):
     return sum(1 for t in REVIEWS if t.strftime("%H:%M") not in seen["reviews"] and now.time() < t)
 
 
-def pending_reasons(seen, now):
-    """What's new since the AI last looked. Updates `seen` in place."""
+def pending_reasons(seen, now, bk=None):
+    """What's new since the AI last looked. Updates `seen` in place. `bk` (the paper book) enables the
+    management wake for open positions."""
     today = now.strftime("%Y-%m-%d")
     reasons = []
     alerts = read_rows("opportunities.csv", lambda r: r.get("date") == today)
-    if len(alerts) > seen["alerts"]:
+    if len(alerts) > seen["alerts"] and now.time() >= ALERT_BATCH_AT:
         new = alerts[seen["alerts"]:]
-        reasons.append("%d new intraday alert(s) from the market watcher -- judge each; take only the ones "
-                       "you can justify: %s" % (len(new), "; ".join(
+        reasons.append("%d new intraday alert(s) from the market watcher -- leads only; the default is no trade "
+                       "(judge them together; correlated longs are one bet): %s" % (len(new), "; ".join(
                            "%s %s entry %s stop %s target %s" % (r.get("symbol"), r.get("setup"), r.get("entry"),
                                                                  r.get("stop"), r.get("target")) for r in new)))
         seen["alerts"] = len(alerts)
-    near = read_rows("rejected.csv", lambda r: r.get("date") == today and r.get("kind") == "equity"
-                     and (_num(r.get("net_rr")) or 0) >= NEAR_GATE_RR)
-    last = seen.get("refused_at")
-    due = last is None or (now - datetime.datetime.fromisoformat(last)).total_seconds() >= REFUSED_EVERY_MIN * 60
-    spare = MAX_RUNS_PER_DAY - seen["runs"] - reviews_left(seen, now) > 0
-    if len(near) > seen["refused"] and due and spare:
-        new = near[seen["refused"]:]
-        reasons.append("%d new setup(s) refused just under the net R:R gate (>= %.1f): %s -- your call whether "
-                       "any deserves a trade with a stop at real structure" % (
-                           len(new), NEAR_GATE_RR, ", ".join(sorted(set(r.get("symbol") or "?" for r in new)))))
-        seen["refused"] = len(near)
-        seen["refused_at"] = now.isoformat()
-    n = count_rows("options_calls.csv", lambda r: str(r.get("time", "")).startswith(today) and r.get("status") == "CALL")
-    if n > seen["spread_calls"]:
-        reasons.append("new option credit-spread call")
-        seen["spread_calls"] = n
-    sd = latest_scan_date()
-    if sd and sd != seen.get("scan_date"):
-        reasons.append("new multi-day equity scan for %s (investing pool)" % sd)
-        seen["scan_date"] = sd
+    if bk is not None:
+        reasons += manage_reasons(seen, now, bk)
     for t in REVIEWS:
         key = t.strftime("%H:%M")
         if now.time() >= t and key not in seen["reviews"] and (now - now.replace(hour=t.hour, minute=t.minute)).seconds < 1800:
@@ -194,9 +159,52 @@ def pending_reasons(seen, now):
     return reasons
 
 
-def run_ai(reason, dry=False):
+def manage_reasons(seen, now, bk):
+    """Wake to MANAGE open positions: one reaches +/-MANAGE_R (once per position and side), or NIFTY's last
+    completed 5m close crosses its open while a trading-pool position is open. Errors never wake the AI."""
+    out = []
+    try:
+        book = book_mod.load(bk.path)
+        opened = bk.open_positions(book)
+    except Exception:
+        return out
+    flagged = seen.setdefault("managed", [])
+    for p in opened:
+        r = p.get("open_R")
+        if r is None or p.get("source") == "rule":      # the basket is rule-managed, not the AI's
+            continue
+        side = "up" if r >= MANAGE_R else "down" if r <= -MANAGE_R else None
+        key = "%s|%s" % (p["id"], side)
+        if side and key not in flagged:
+            flagged.append(key)
+            out.append("open position %s %s is at %+.2fR -- manage it (hold, or close_position with a reason)"
+                       % (p["pool"], p["symbol"], r))
+    if any(p["pool"] == "trading" for p in opened):
+        try:
+            nt = bk.nifty_trend()
+            side = "above" if nt["close"] > nt["open"] else "below"
+            if seen.get("nifty_side") and side != seen["nifty_side"]:
+                out.append("NIFTY crossed %s its open (%.2f vs %.2f at %s) with a trading-pool position open"
+                           % (side, nt["close"], nt["open"], nt["at"]))
+            seen["nifty_side"] = side
+        except Exception:
+            pass
+    return out
+
+
+def record_stats(bk):
+    """Shadow + real record for the prompt (the AI sees its own results every run)."""
+    try:
+        return json.dumps({"shadow": bk.shadow_stats(), "real": bk.journal_stats()}, default=str)
+    except Exception as e:
+        return "unavailable (%s)" % str(e)[:120]
+
+
+def run_ai(reason, dry=False, stats=None):
     """One headless Claude session with only the day-trader MCP tools. Returns its final text."""
-    cmd = ["claude", "-p", PROMPT.format(reason=reason), "--mcp-config", MCP_CONFIG, "--strict-mcp-config",
+    if stats is None:
+        stats = record_stats(book_mod.Book())
+    cmd = ["claude", "-p", PROMPT.format(reason=reason, stats=stats), "--mcp-config", MCP_CONFIG, "--strict-mcp-config",
            "--allowedTools", "mcp__day-trader", "mcp__nse-live", "mcp__nse-history",
            "--disallowedTools", "mcp__nse-history__force_gc", "--output-format", "text"]
     if dry:
@@ -225,6 +233,9 @@ def mark(bk):
     for p in res["closed"]:
         emit("EXIT %s %s %s at %.2f -> net Rs %+.0f (%sR)" % (p["pool"], p["symbol"], p["exit_reason"], p["exit"],
                                                             p["net_inr"], p["R"]))
+    for p in res.get("shadow_closed") or []:
+        emit("SHADOW EXIT %s %s %s at %.2f -> net Rs %+.0f (%sR, p_win %s)" % (
+            p["pool"], p["symbol"], p["exit_reason"], p["exit"], p["net_inr"], p["R"], p.get("p_win")))
     for m in res["open"]:
         if m.get("error"):
             emit("MARK %s: %s" % (m["symbol"], m["error"]))
@@ -240,24 +251,34 @@ def notify(notifier, bk):
         emit("PHONE ERROR %s" % str(e)[:200])
 
 
+def mark_loop(bk, stop_event=None):
+    """Automatic exits on their own thread: a 10-minute AI run must not stall a stop (council 2026-12-01).
+    The book's file lock keeps this and the AI's MCP server from overwriting each other."""
+    while not (stop_event is not None and stop_event.is_set()):
+        now = now_ist()
+        if is_trading_day(now.date()) and OPEN <= now.time() <= datetime.time(15, 35):
+            mark(bk)
+        time.sleep(MARK_SECONDS)
+
+
 def cmd_run(a):
     bk = book_mod.Book()
     notifier = phone_alerts.Notifier(log=emit)
-    emit("phone alerts: %s" % ("iMessage on" if notifier.enabled else "off (run scripts/phone_alerts.py setup)"))
-    emit("AI TRADER start: paper only; marks every %ds in session; AI runs max %d/day, %d min apart. Ctrl-C to stop."
-         % (POLL_SECONDS, MAX_RUNS_PER_DAY, MIN_GAP_MIN))
+    emit("phone alerts: %s" % ("on" if notifier.enabled else "off (run scripts/phone_alerts.py setup)"))
+    emit("AI TRADER start: paper only; SHADOW mode (live AI entries paused 2026-12-01); marks every %ds in its own "
+         "thread; AI runs max %d/day, %d min apart. Ctrl-C to stop." % (MARK_SECONDS, MAX_RUNS_PER_DAY, MIN_GAP_MIN))
+    threading.Thread(target=mark_loop, args=(bk,), name="mark", daemon=True).start()
     last_deferred = None
     while True:
         now = now_ist()
         if is_trading_day(now.date()) and OPEN <= now.time() <= datetime.time(16, 0):
-            if now.time() <= datetime.time(15, 35):
-                mark(bk)
             notify(notifier, bk)                 # leads + exits go out before the AI run, not after it
             seen = load_seen()
-            reasons = pending_reasons(seen, now)
+            reasons = pending_reasons(seen, now, bk)
             last = datetime.datetime.fromisoformat(seen["last_run"]) if seen.get("last_run") else None
             gap_ok = last is None or (now - last).total_seconds() >= MIN_GAP_MIN * 60
-            gap_ok = gap_ok or any("intraday alert(s) from the market watcher" in r for r in reasons)  # alerts can't wait
+            gap_ok = gap_ok or any("intraday alert(s) from the market watcher" in r or r.startswith("open position")
+                                   or r.startswith("NIFTY crossed") for r in reasons)   # these can't wait
             if reasons and seen["runs"] < MAX_RUNS_PER_DAY and gap_ok:
                 seen["runs"] += 1
                 seen["last_run"] = now.isoformat()

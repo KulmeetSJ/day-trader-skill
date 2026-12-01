@@ -93,12 +93,43 @@ they add orchestration, not financial logic. State lives in git-ignored `trader/
 Mon-Fri and at login; on an NSE trading day (`calendar_in`) it starts whatever isn't running, each under
 `caffeinate -i`, logging to `trader/state/<name>.log`:
 - `market_watch.py --equities` -- intraday watcher (exits at the 15:00 cutoff, so it's started daily);
-- `options_watch.py run`, `equity_calls.py run`, `ai_trader.py run` -- long-running daemons.
+- `ai_trader.py run`, `momentum_basket.py run` -- long-running daemons (`options_watch`/`equity_calls` retired 2026-12-01).
 `daily_start.py status` shows what's up; `daily_start.py stop` stops them. Processes are found by script path
 on the full command line: Homebrew python runs as `.../Python.app/Contents/MacOS/Python` and `caffeinate -i`
 keeps a helper child naming the script, so a `pgrep python...` match hits the helper, not the worker (this
 left duplicate watchers running until 2026-11-20). `start` stops duplicates, keeping the newest.
 A sleeping Mac misses the open: `sudo pmset repeat wakeorpoweron MTWRF 08:55:00`.
+
+**COUNCIL REVIEW 2026-12-01 -- what runs now (user approved P0+P1+P2; supersedes the quick-profit notes below).**
+A 4-agent review (researcher / options trader / AI trader / developer) found no intraday or option-buy edge:
+NIFTY and 94% of NIFTY200 drift DOWN open->close on average (equity returns are overnight); the watcher's setups
+beat random picks but gross ~Rs 55/trade < Rs 73 charges; a book-faithful 1y replay of the quick-profit plan lost
+Rs 9.5k/521 trades; no time/gap/NIFTY/1-per-day filter survived a holdout; option buys can't fit a Rs 2,000 stop;
+weekly debit spreads/buys lose on bhavcopy prices. Changes:
+- `book.py` `TRADING_EQUITY_ENABLED = TRADING_OPTIONS_ENABLED = False` (TRADING_POOL_PAUSED) and
+  `INVESTING_AI_ENABLED = False` (INVESTING_RULES_ONLY: MCP previews are source="ai"). The AI records ideas with
+  `shadow_trade` (live + 1 tick, p_win, rationale; walked by `mark()` with the real exit rules, scored at a Rs 2,000-
+  risk size after charges); `shadow_stats` = net R, hit rate, Brier vs base rate. Re-enable only on evidence
+  (>= 100 shadow trades with net R > 0 AND Brier < base, or a date-split replay that passes).
+- `ai_trader.py`: new prompt (no Rs/day target, no quota, default NO TRADE, its own stats injected); alerts before
+  09:50 batched into one run; near-gate / spread-call / multi-day-scan wakes removed; management wake at +/-0.5R
+  or NIFTY crossing its open; reviews 09:50/11:00/13:30/15:50; max 10 runs/day; `mark()` on its own 60-s thread.
+  `book.py` load->save is guarded by an flock on `ai_book.json.lock` (MCP server vs mark thread).
+- Engine fixes (`book.py`): the fill's own 5m bar isn't walked; intraday walk stops at the 15:15 bar and flat-by
+  exits at its close (even when marked late / next day); positional stops also walk today's 5m bars
+  (gap-through = min(stop, open) - tick, flagged `gap_through`); option buys fill at the live ASK with drift and
+  per-trade-loss checks; NIFTY filter re-checked at fill.
+- `scoreboard.py`: the watcher's daily-loss halt uses the TRADEABLE book (first 3 calls/day); all-calls kept as
+  `all_calls_*`. `timemachine.simulate_exit(fills="live")` matches the book's fills; `backtest_intraday.run_variant`
+  defaults to it (results are more negative than earlier reports).
+- `phone_alerts.py` `SEND_LEADS = False` (watcher alerts lose on average); shadow and basket events are labelled.
+- INVESTING pool = `scripts/momentum_basket.py` (daily_start job; state `trader/state/momentum_basket.json`):
+  top 10 of the 100 most-traded NIFTY200 names by 12-1 momentum, buffer 20, monthly rebalance, ~Rs 10k/name,
+  stop -15%, target +35%, max hold 260 sessions, placed at 09:30 via the book (source="rule"), at most 3/day.
+  `capital.ENFORCE_POOLS = {"investing": True}`. Benchmarks: NIFTYBEES and a seeded random-10 basket. Backtest:
+  ~12%/yr, ~-30% drawdowns, +1-4 pts/yr over random baskets (noise-level; universe has survivorship bias).
+- Retired from daily_start: `options_watch` and `equity_calls` (research scripts remain). `option_snaps` keeps
+  recording chains; an intraday option-buy test needs >= 120 sessions of them.
 
 **AI trader -- the primary path now** (`trader-mcp/`, `scripts/ai_trader.py`, `.mcp.json` -> `day-trader`).
 The user's goal: an MCP server where the AI, not fixed rules, analyses and decides, triggered automatically.

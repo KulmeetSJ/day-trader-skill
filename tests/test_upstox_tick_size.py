@@ -10,6 +10,7 @@ Verifies:
 Python 3.8+ compatible.
 """
 
+import datetime
 from decimal import Decimal
 import gzip
 import io
@@ -538,7 +539,9 @@ class TestUpstoxTickSizeNormalization(unittest.TestCase):
         self.assertEqual(cur_ord["limit_price"], "84.1025")
         self.assertEqual(cur_ord["stop_loss_stop_price"], "84.0000")
         self.assertEqual(cur_ord["take_profit_limit_price"], "84.5125")
-        cur_chk = risk_mod.check([cur_ord], cur_cfg, today="2026-10-19", market="IN", instruments_cache=payload)
+        # pin the clock to the plan's date: USDINR26NOVFUT expired 2026-11-24 (test was date-dependent)
+        cur_chk = risk_mod.check([cur_ord], cur_cfg, today="2026-10-19", now=datetime.datetime(2026, 10, 19, 5, 0),
+                                 market="IN", instruments_cache=payload)
         self.assertEqual(cur_chk["results"][0]["verdict"], "PASS", cur_chk["results"][0].get("reasons"))
         cur_plain = ticket_mod.plain(cur_ord, market="IN")
         self.assertIn("84.1025", cur_plain)

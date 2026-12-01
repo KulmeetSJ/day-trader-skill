@@ -24,6 +24,8 @@ class FakeProvider(object):
     def __init__(self, price=1335.40):
         self.price = price
         self.bars = []
+        self.daily = None            # daily bars for positional marks (None = same as .bars)
+        self.opt_bid, self.opt_ask = 99.9, 100.0
         # NIFTY rising 09:15-09:55 on the test day: above its open and its EMA20 (trading-pool filter passes)
         self.nifty_bars = [{"date": "2026-10-21", "start": "%02d:%02d" % divmod(9 * 60 + 15 + 5 * i, 60),
                             "o": 25000.0 + 10 * i, "c": 25005.0 + 10 * i} for i in range(9)]
@@ -37,7 +39,10 @@ class FakeProvider(object):
         return {"bars": self.bars}
 
     def get_historical_data(self, symbol, range_str="3mo", interval="1d"):
-        return {"bars": self.bars}
+        return {"bars": self.daily if self.daily is not None else self.bars}
+
+    def get_option_chain(self, underlying, expiry=None):
+        return {"strikes": [{"strike": 27000.0, "ce": {"bid": self.opt_bid, "ask": self.opt_ask}}]}
 
 
 class Clock(object):
@@ -56,8 +61,18 @@ def bar(start, o, h, l, c, day="2026-10-21"):
     return {"date": day, "start": start, "o": o, "h": h, "l": l, "c": c}
 
 
+FLAGS = ("TRADING_EQUITY_ENABLED", "TRADING_OPTIONS_ENABLED", "INVESTING_AI_ENABLED")
+
+
 class Base(unittest.TestCase):
+    """Engine mechanics, with the 2026-12-01 pause switches turned ON (TestPause covers them OFF)."""
+    ENABLE = True
+
     def setUp(self):
+        self._flags = {f: getattr(book_mod, f) for f in FLAGS}
+        for f in FLAGS:
+            setattr(book_mod, f, self.ENABLE)
+        self.addCleanup(lambda: [setattr(book_mod, f, v) for f, v in self._flags.items()])
         d = tempfile.mkdtemp()
         self.inst_path, _, _ = tick_t._write_inr_cache(d)
         self.p = FakeProvider()
@@ -255,12 +270,161 @@ class TestOptions(Base):
         self.assertIn("daily loss", str(cm.exception))
 
 
+class TestPause(Base):
+    """2026-12-01 council review: live AI entries paused, investing pool rules-only, shadow mode."""
+    ENABLE = False
+
+    def test_trading_pool_and_options_paused(self):
+        with self.assertRaises(book_mod.BookError) as cm:
+            self.bk.preview_equity("trading", "RELIANCE", stop=1320.0, target=1376.0)
+        self.assertIn("TRADING_POOL_PAUSED", str(cm.exception))
+        with self.assertRaises(book_mod.BookError) as cm:
+            self.bk.preview_options("NIFTY")
+        self.assertIn("TRADING_POOL_PAUSED", str(cm.exception))
+
+    def test_investing_pool_rules_only(self):
+        with self.assertRaises(book_mod.BookError) as cm:
+            self.bk.preview_equity("investing", "RELIANCE", stop=1135.0, target=1810.0)
+        self.assertIn("INVESTING_RULES_ONLY", str(cm.exception))
+        pv = self.bk.preview_equity("investing", "RELIANCE", stop=1135.0, target=1810.0, source="rule",
+                                    setup="mom12_1", max_capital=10000.0, max_hold_days=260)
+        self.assertEqual(pv["verdict"], "PASS", pv["reasons"])
+        self.assertLessEqual(pv["capital_inr"], 10000.0)
+        self.assertGreater(pv["capital_inr"], 8000.0)
+        pos = self.bk.place(pv["preview_id"], "Momentum basket rebalance: rank 3 of 100.")
+        self.assertEqual((pos["source"], pos["setup"], pos["max_hold_days"]), ("rule", "mom12_1", 260))
+        self.assertEqual(self.bk.journal_tail(1)[0]["source"], "rule")
+
+    def test_server_preview_is_ai_source(self):
+        orig = server._book
+        server._book = lambda: self.bk
+        try:
+            r = server.handle({"id": 9, "method": "tools/call", "params": {"name": "preview_equity_trade", "arguments": {
+                "pool": "investing", "symbol": "RELIANCE", "stop": 1135.0, "target": 1810.0, "setup": "mom12_1"}}})
+        finally:
+            server._book = orig
+        self.assertIn("INVESTING_RULES_ONLY", r["result"]["content"][0]["text"])
+
+    def test_shadow_trade_scored_with_real_exit_rules(self):
+        sh = self.bk.shadow_trade("trading", "RELIANCE", 1320.0, 1356.0, 0.45, "Sector move with NIFTY firm; tight base.",
+                                  base_rate="watcher alerts ~0.38")
+        self.assertEqual((sh["status"], sh["entry"]), ("OPEN", 1335.45))
+        self.assertEqual(sh["qty"], min(int(2000 // (1335.45 - 1320.0)), int(75000 // 1335.45)))
+        self.assertEqual(book_mod.load(self.bk.path)["positions"], [])       # nothing filled
+        self.p.bars = [bar("10:00", 1335.4, 1340, 1330, 1338), bar("10:05", 1338, 1360, 1337, 1358)]
+        self.clock.set("10:10")
+        res = self.bk.mark()
+        self.assertEqual([x["exit_reason"] for x in res["shadow_closed"]], ["TARGET"])
+        st = self.bk.shadow_stats()
+        self.assertEqual((st["closed"], st["wins"], st["open"]), (1, 1, 0))
+        self.assertGreater(st["net_inr"], 0)
+        self.assertAlmostEqual(st["brier"], (0.45 - 1) ** 2, places=3)
+        self.assertEqual(st["brier_base"], 0.0)
+        ev = [j["event"] for j in self.bk.journal_tail()]
+        self.assertEqual(ev, ["SHADOW_OPEN", "SHADOW_CLOSE"])
+
+    def test_shadow_trade_validation_window_and_daily_limit(self):
+        with self.assertRaises(book_mod.BookError):
+            self.bk.shadow_trade("trading", "RELIANCE", 1320.0, 1356.0, 1.5, "Probability out of range here.")
+        with self.assertRaises(book_mod.BookError):
+            self.bk.shadow_trade("trading", "RELIANCE", 1320.0, 1356.0, 0.4, "")
+        with self.assertRaises(book_mod.BookError):
+            self.bk.shadow_trade("trading", "RELIANCE", 1340.0, 1356.0, 0.4, "Stop above the live price is not long.")
+        for i in range(3):
+            self.bk.shadow_trade("trading", "S%d" % i, 1320.0, 1356.0, 0.4, "Shadow entry number %d today." % i)
+        with self.assertRaises(book_mod.BookError) as cm:
+            self.bk.shadow_trade("trading", "S9", 1320.0, 1356.0, 0.4, "A fourth shadow entry today.")
+        self.assertIn("3 entries/day", str(cm.exception))
+        self.bk.shadow_trade("investing", "S9", 1200.0, 1700.0, 0.4, "Investing pool has its own limit.")
+        self.clock.set("15:05")
+        with self.assertRaises(book_mod.BookError):
+            self.bk.shadow_trade("investing", "S8", 1200.0, 1700.0, 0.4, "After the 15:00 entry cutoff.")
+
+    def test_capital_cap_enforced_for_investing_only(self):
+        self.assertTrue(book_mod.capital.enforced("investing"))
+        self.assertEqual(book_mod.capital.enforced("trading"), bool(book_mod.capital.ENFORCE))
+
+
+class TestMarkFixes(Base):
+    """P1 engine fixes (council review 2026-12-01)."""
+
+    def open_trading(self, hhmm="10:00"):
+        self.clock.set(hhmm)
+        pv = self.bk.preview_equity("trading", "RELIANCE", stop=1320.0, target=1376.0)
+        return self.bk.place(pv["preview_id"], "Entry for an engine-fix test.")
+
+    def test_fill_bar_is_not_walked(self):
+        self.clock.t = self.clock.t.replace(hour=10, minute=0, second=30)
+        pv = self.bk.preview_equity("trading", "RELIANCE", stop=1320.0, target=1376.0)
+        self.bk.place(pv["preview_id"], "Filled 30s into the 10:00 bar.")
+        self.p.bars = [bar("10:00", 1325, 1336, 1315, 1335), bar("10:05", 1335, 1338, 1330, 1336)]
+        self.clock.set("10:10")
+        res = self.bk.mark()
+        self.assertEqual(res["closed"], [])                  # the 10:00 bar's 1315 low printed before the fill
+
+    def test_flat_by_uses_the_1515_close_even_when_marked_late(self):
+        self.open_trading()
+        self.p.bars = [bar("15:10", 1335, 1338, 1333, 1336), bar("15:15", 1336, 1340, 1335, 1339),
+                       bar("15:25", 1339, 1339, 1300, 1301)]         # closing-auction print below the stop
+        self.clock.set("15:38")
+        c = self.bk.mark()["closed"][0]
+        self.assertEqual((c["exit_reason"], c["exit"]), ("FLAT_BY", 1338.95))
+
+    def test_flat_by_overdue_next_day_uses_the_entry_day(self):
+        self.open_trading()
+        self.p.bars = [bar("15:15", 1336, 1340, 1335, 1339), bar("09:15", 1300, 1301, 1290, 1295, day="2026-10-22")]
+        self.clock.set("09:20", datetime.date(2026, 10, 22))
+        c = self.bk.mark()["closed"][0]
+        self.assertEqual((c["exit_reason"], c["exit"]), ("FLAT_BY", 1338.95))
+
+    def test_positional_stop_checked_on_todays_5m_bars(self):
+        pv = self.bk.preview_equity("investing", "RELIANCE", stop=1290.0, target=1450.0)
+        self.bk.place(pv["preview_id"], "Multi-day entry for the intraday-stop test.")
+        self.p.daily = [bar("00:00", 1336, 1345, 1330, 1340, day="2026-10-22")]
+        self.p.bars = [bar("10:00", 1320, 1322, 1280, 1285, day="2026-10-23")]   # breaks 1290 intraday
+        self.clock.set("10:10", datetime.date(2026, 10, 23))
+        c = self.bk.mark()["closed"][0]
+        self.assertEqual((c["exit_reason"], c["exit"]), ("STOP", 1289.95))
+
+    def test_positional_gap_through_is_flagged(self):
+        pv = self.bk.preview_equity("investing", "RELIANCE", stop=1290.0, target=1450.0)
+        self.bk.place(pv["preview_id"], "Multi-day entry for the gap test.")
+        self.p.daily = []
+        self.p.bars = [bar("09:15", 1250, 1260, 1240, 1255, day="2026-10-22")]
+        self.clock.set("09:25", datetime.date(2026, 10, 22))
+        c = self.bk.mark()["closed"][0]
+        self.assertEqual((c["exit"], c.get("gap_through")), (1249.95, True))
+
+    def test_nifty_rechecked_at_fill(self):
+        pv = self.bk.preview_equity("trading", "RELIANCE", stop=1320.0, target=1376.0)
+        self.p.nifty_bars = [dict(b, c=24990.0 - 10 * i) for i, b in enumerate(self.p.nifty_bars)]
+        with self.assertRaises(book_mod.BookError) as cm:
+            self.bk.place(pv["preview_id"], "NIFTY turned down after the preview.")
+        self.assertIn("NIFTY_FILTER at fill", str(cm.exception))
+
+
+class TestOptionFill(Base):
+    SIG = TestOptions.SIG
+
+    def test_fills_at_live_ask_and_refuses_a_run_away_premium(self):
+        self.signals = [dict(self.SIG)]
+        self.p.opt_ask = 101.0
+        pos = self.bk.place(self.bk.preview_options("NIFTY")[0]["preview_id"], "Buying the call at the live ask.")
+        self.assertEqual(pos["entry"], 101.05)
+        self.p.opt_ask = 104.0                                    # +0.4R past the preview premium (R = 10)
+        pid = self.bk.preview_options("NIFTY")[0]["preview_id"]
+        with self.assertRaises(book_mod.BookError) as cm:
+            self.bk.place(pid, "Premium ran away since the preview.")
+        self.assertIn("chasing", str(cm.exception))
+
+
 class TestServer(unittest.TestCase):
     def test_initialize_and_list(self):
         r = server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         self.assertEqual(r["result"]["serverInfo"]["name"], "day-trader")
         names = [t["name"] for t in server.handle({"id": 2, "method": "tools/list"})["result"]["tools"]]
-        for n in ("portfolio", "preview_equity_trade", "place_trade", "close_position", "get_signals"):
+        for n in ("portfolio", "preview_equity_trade", "place_trade", "close_position", "get_signals",
+                  "shadow_trade", "shadow_stats"):
             self.assertIn(n, names)
         self.assertIsNone(server.handle({"method": "notifications/initialized"}))
 

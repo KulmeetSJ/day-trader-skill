@@ -9,9 +9,10 @@
 
 `start` launches, each under `caffeinate -i` with output appended to trader/state/<name>.log:
   market_watch  --equities   intraday leads; exits by itself at the 15:00 cutoff, so it is started daily
-  options_watch run          credit-spread rules 15:10 / tracking 15:40 (long-running)
-  equity_calls  run          multi-day scan + tracking 15:45 (long-running)
-  ai_trader     run          marks the AI paper book and wakes Claude on new calls (long-running)
+  ai_trader     run          marks the AI paper book (own thread) and wakes Claude for SHADOW decisions (long-running)
+  momentum_basket run        the investing pool's rules-based monthly momentum basket, daily pass 09:30 (long-running)
+Retired 2026-12-01 (council review, user approved): options_watch (credit spreads lost on real bhavcopy prices)
+and equity_calls (no daily setup beat random entries after charges). Their scripts remain for research runs.
   option_snaps  run          records NIFTY/BANKNIFTY option chains every 5 min (research data; exits at the close)
 Any that is already running is left alone, so running `start` twice is safe. On an NSE holiday or a
 weekend it does nothing (calendar_in). Paper only: none of these place orders anywhere.
@@ -37,9 +38,8 @@ IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 # (name, script args, log file, start only before this IST time -- None = any time)
 JOBS = [
     ("market_watch", ["scripts/market_watch.py", "--equities"], "watch.log", datetime.time(15, 0)),
-    ("options_watch", ["scripts/options_watch.py", "run"], "options_watch.log", None),
-    ("equity_calls", ["scripts/equity_calls.py", "run"], "equity_calls.log", None),
     ("ai_trader", ["scripts/ai_trader.py", "run"], "ai_trader.log", None),
+    ("momentum_basket", ["scripts/momentum_basket.py", "run"], "momentum_basket.log", None),
     ("option_snaps", ["scripts/option_snapshots.py", "run"], "option_snaps.log", datetime.time(15, 30)),
 ]
 
@@ -146,10 +146,10 @@ def cmd_stop(a):
     for name, args, _, _ in JOBS:
         pids = running(args[0])
         if not pids:
-            print("%-14s not running" % name)
+            print("%-16s not running" % name)
             continue
         left = stop_pids(pids)
-        print("%-14s stopped pid %s%s" % (name, ",".join(map(str, pids)),
+        print("%-16s stopped pid %s%s" % (name, ",".join(map(str, pids)),
                                          (" (STILL ALIVE: %s)" % left) if left else ""))
     return 0
 
@@ -157,7 +157,7 @@ def cmd_stop(a):
 def cmd_status(a):
     for name, args, logname, _ in JOBS:
         pids = running(args[0])
-        print("%-14s %s" % (name, ("running pid " + ",".join(map(str, pids))) if pids else "NOT running"))
+        print("%-16s %s" % (name, ("running pid " + ",".join(map(str, pids))) if pids else "NOT running"))
     print("launchd agent: %s" % ("installed (%s)" % PLIST if os.path.exists(PLIST) else "not installed"))
     return 0
 

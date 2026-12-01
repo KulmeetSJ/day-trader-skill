@@ -41,6 +41,10 @@ FLAT_BY = "15:20"
 # limit, so it fills at the target. 1R stays the PLANNED risk (entry - stop), so R is comparable.
 TICK = 0.05
 SLIP_TICKS = 1
+# The watcher's daily-loss halt is computed on the TRADEABLE book: the first TRADEABLE_PER_DAY distinct calls
+# (trader-risk's 3 entries/day), same as backtest_intraday.portfolio(). On 2026-12-01 the sum of all 38 alerts
+# (37 inside 20 minutes) latched the halt on a book nobody could have held. The all-calls sum is kept as research.
+TRADEABLE_PER_DAY = 3
 
 
 def slot(hhmm):
@@ -253,7 +257,9 @@ def build(date=None, provider=None, totals=None, on_totals=None, calls_only=Fals
                 "GROSS Rs", "NET Rs")]
     tot_r, tot_pnl, tot_net, n = 0.0, 0.0, 0.0, 0
     unscored, worst_case, odds_seen = [], 0.0, []
-    for c in calls:
+    tr = {"net": 0.0, "worst": 0.0, "scored": 0, "unscored": []}       # the first TRADEABLE_PER_DAY calls
+    for ci, c in enumerate(calls):
+        tradeable = ci < TRADEABLE_PER_DAY
         try:
             status, px, r, pnl = score(c, bars_for(c["symbol"]), now_slot)
         except Exception as ex:   # one bad symbol must not hide the rest
@@ -269,8 +275,13 @@ def build(date=None, provider=None, totals=None, on_totals=None, calls_only=Fals
         odds_seen.append((c.get("p_target"), c.get("p_stop"), status))
         if r is not None:
             tot_r, tot_pnl, n = tot_r + r, tot_pnl + pnl, n + 1
-            tot_net += net if net is not None else pnl
-            worst_case += net if net is not None else pnl
+            v = net if net is not None else pnl
+            tot_net += v
+            worst_case += v
+            if tradeable:
+                tr["net"] += v
+                tr["worst"] += v
+                tr["scored"] += 1
         elif pending_fill(c, bars_for(c["symbol"]), now_slot):
             pass   # alerted, but its fill bar hasn't printed yet: not in the trade, nothing lost
         else:
@@ -282,12 +293,22 @@ def build(date=None, provider=None, totals=None, on_totals=None, calls_only=Fals
                 e, st, q = _num(c.get("entry")), _num(c.get("stop")), _num(c.get("qty"))
                 risk = abs(e - st) * q if None not in (e, st, q) else 0.0
             worst_case -= abs(risk)
+            if tradeable:
+                tr["worst"] -= abs(risk)
+                tr["unscored"].append(c["symbol"])
     if totals is not None:
-        totals.update(day_totals(date, today, len(calls), n, tot_net, worst_case, unscored))
+        totals.update(day_totals(date, today, min(len(calls), TRADEABLE_PER_DAY), tr["scored"], tr["net"],
+                                 tr["worst"], tr["unscored"]))
+        totals.update(all_calls=len(calls), all_calls_net_inr=round(tot_net, 2),
+                      all_calls_net_inr_worst_case=round(worst_case, 2),
+                      basis="first %d calls of the day (trader-risk entries/day); all_calls_* = every alert"
+                            % TRADEABLE_PER_DAY)
         if on_totals is not None:
             on_totals(totals)
     lines += ["", "%d calls scored: total %+.2fR | gross %+.0f Rs | net %+.0f Rs after est. charges"
               % (n, tot_r, tot_pnl, tot_net),
+              "Tradeable book (first %d calls -- what the daily-loss halt uses): net %+.0f Rs (%d scored)"
+              % (TRADEABLE_PER_DAY, tr["net"], tr["scored"]),
               "R = move / (entry - stop); 1R = the loss if the stop is hit. Stop is checked before target in",
               "each bar (conservative). Net uses each call's charge estimate from trader-budget (watch_events.jsonl)."]
     lines += odds_check("Alerted calls", odds_seen)

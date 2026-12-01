@@ -1296,9 +1296,14 @@ def test_forensic_underlying_spot_breaching_invalidation_rejected(specialist):
     assert any("INVALIDATED_SETUP" in r for r in sig["rejection_reasons"])
 
 
-def test_forensic_universe_scan_coverage_matches_reported_counts():
-    """Forensic 3: Total universe scan coverage must match reported instrument counts."""
+def test_forensic_universe_scan_coverage_matches_reported_counts(monkeypatch):
+    """Forensic 3: Total universe scan coverage must match reported instrument counts.
+    The eligible universe is pinned to 230 names: the live instrument master's count drifts as contracts
+    list and expire, which made this test date-dependent (failed 2026-12-01)."""
+    import orchestrator
     from orchestrator import MarketIntelligenceOrchestrator
+    monkeypatch.setattr(orchestrator, "get_fo_scan_universe",
+                        lambda include_stocks=True: ["NIFTY"] + ["FO%03d" % i for i in range(229)])
     orch = MarketIntelligenceOrchestrator()
     res = orch.run_market_intelligence(query="NIFTY", top_n=1)
     assert res["total_evaluated"] == 1

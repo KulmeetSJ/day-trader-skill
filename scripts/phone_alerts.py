@@ -106,14 +106,26 @@ def _rs(x):
         return "Rs ?"
 
 
+# Watcher leads are NOT pushed since 2026-12-01: the council review found the watcher's alerts lose after
+# charges on average, so calling them "strong leads" on the phone was misleading. Set True to restore.
+SEND_LEADS = False
+
+
 def fmt_event(e):
+    who = "BASKET" if e.get("source") == "rule" else "AI"
     if e.get("event") == "OPEN":
         why = str(e.get("rationale") or "").strip()
-        return ("AI BUY %s (%s) x%s @ %s | stop %s | target %s\n%s"
-                % (e.get("symbol"), e.get("pool"), e.get("qty"), e.get("entry"), e.get("stop"), e.get("target"),
+        return ("%s BUY %s (%s) x%s @ %s | stop %s | target %s\n%s"
+                % (who, e.get("symbol"), e.get("pool"), e.get("qty"), e.get("entry"), e.get("stop"), e.get("target"),
                    (why[:220] + ("..." if len(why) > 220 else ""))))
     if e.get("event") == "CLOSE":
-        return ("AI EXIT %s (%s) %s @ %s -> %s (%sR)"
+        return ("%s EXIT %s (%s) %s @ %s -> %s (%sR)"
+                % (who, e.get("symbol"), e.get("pool"), e.get("reason"), e.get("exit"), _rs(e.get("net_inr")), e.get("R")))
+    if e.get("event") == "SHADOW_OPEN":
+        return ("AI SHADOW (not filled) %s (%s) @ %s | stop %s | target %s | p_win %s"
+                % (e.get("symbol"), e.get("pool"), e.get("entry"), e.get("stop"), e.get("target"), e.get("p_win")))
+    if e.get("event") == "SHADOW_CLOSE":
+        return ("AI SHADOW EXIT %s (%s) %s @ %s -> %s (%sR) [not filled]"
                 % (e.get("symbol"), e.get("pool"), e.get("reason"), e.get("exit"), _rs(e.get("net_inr")), e.get("R")))
     return None
 
@@ -173,7 +185,7 @@ class Notifier(object):
         items = [t for t in (fmt_event(e) for e in journal[s["journal_n"]:]) if t]
         leads = self._leads_today(today)
         new_leads = leads[s["leads_n"]:]
-        if new_leads:
+        if new_leads and SEND_LEADS:
             try:
                 nt = bk.nifty_trend()
                 if nt["up"]:
@@ -191,7 +203,7 @@ class Notifier(object):
             return None
         text = "Day Trader (paper) %s\n\n%s" % (now.strftime("%H:%M"), "\n\n".join(items))
         try:
-            prio = "high" if any(i.startswith(("AI BUY", "AI EXIT")) for i in items) else "default"
+            prio = "high" if any(i.startswith(("AI BUY", "AI EXIT", "BASKET BUY", "BASKET EXIT")) for i in items) else "default"
             errs = self.sender(self.cfg, text, prio)
             if errs:
                 self.log("phone: partial delivery: %s" % "; ".join(errs))

@@ -57,7 +57,50 @@ TRADING_MIN_RR = 1.0
 # (-Rs 2.7k vs -Rs 41k unfiltered, May 28..Nov 26 2026). Fails closed when NIFTY bars are missing.
 NIFTY_UP_REQUIRED = True
 NIFTY_EMA = 20
+# PAUSED 2026-12-01 (council review, user approved P0): NIFTY/NIFTY200 drift DOWN from open to close on average
+# (all equity return is overnight), and a book-faithful 1y replay of the quick-profit plan lost Rs 9.5k over 521
+# trades; option buys don't fit the Rs 2,000 per-trade stop. The AI keeps deciding in SHADOW mode (shadow_trade:
+# scored, never filled) until its shadow record shows skill. Flip only after a date-split replay passes.
+TRADING_EQUITY_ENABLED = False
+TRADING_OPTIONS_ENABLED = False
+# The investing pool is run by RULES (scripts/momentum_basket.py, source="rule"), not by AI picks.
+INVESTING_AI_ENABLED = False
+SHADOW_CHARGE_INR = None     # None = estimate each shadow trade's charges with trader-budget at a Rs 2,000-risk size
 _LOCK = threading.Lock()
+
+
+class _BookLock(object):
+    """In-process lock + an flock on <book>.lock, so the MCP server (the AI's process) and ai_trader.py's mark
+    thread never interleave a load -> modify -> save of the same book file (lost-write race)."""
+
+    def __init__(self, path):
+        self.path = path + ".lock"
+        self.fh = None
+
+    def __enter__(self):
+        _LOCK.acquire()
+        try:
+            import fcntl
+            os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+            self.fh = open(self.path, "a")
+            fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX)
+        except ImportError:        # non-POSIX: in-process lock only
+            self.fh = None
+        except Exception:
+            _LOCK.release()
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            if self.fh is not None:
+                import fcntl
+                fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
+                self.fh.close()
+        finally:
+            self.fh = None
+            _LOCK.release()
+        return False
 
 
 class BookError(Exception):
@@ -73,10 +116,10 @@ def now_ist():
 def load(path=None):
     path = path or BOOK_PATH
     if not os.path.exists(path):
-        return {"positions": [], "orders": [], "previews": {}, "journal": []}
+        return {"positions": [], "orders": [], "previews": {}, "journal": [], "shadow": []}
     with open(path, encoding="utf-8") as fh:
         b = json.load(fh)
-    for k, v in (("positions", []), ("orders", []), ("previews", {}), ("journal", [])):
+    for k, v in (("positions", []), ("orders", []), ("previews", {}), ("journal", []), ("shadow", [])):
         b.setdefault(k, v)
     return b
 
@@ -136,7 +179,7 @@ class Book(object):
         """Cash a new trade may use: the pool's free capital, or (capital.ENFORCE off, testing stage)
         the whole pool cap, so open positions never refuse or shrink a new one. room() still reports
         the real free capital."""
-        return self.room(book, pool) if capital.ENFORCE else self.cap(pool)
+        return self.room(book, pool) if capital.enforced(pool) else self.cap(pool)
 
     def pool_state(self, book, pool):
         """trader-risk's broker-state view of ONE pool (its own daily loss / trades limits)."""
@@ -178,12 +221,23 @@ class Book(object):
         return {"up": close > open_ and close > ema, "close": close, "open": open_, "ema20": round(ema, 2),
                 "at": todays[-1]["start"]}
 
-    def preview_equity(self, pool, symbol, stop, target, entry=None, setup="ai_discretionary"):
+    def preview_equity(self, pool, symbol, stop, target, entry=None, setup="ai_discretionary", source="ai",
+                       max_capital=None, max_hold_days=None):
         """Size + risk-check a long equity trade. Returns the sized order, the trader-risk verdict and,
-        on PASS, a preview_id to place within PREVIEW_TTL_MIN minutes. Nothing is recorded as a trade."""
+        on PASS, a preview_id to place within PREVIEW_TTL_MIN minutes. Nothing is recorded as a trade.
+        source: "ai" (the MCP tools) or "rule" (scripts/momentum_basket.py). max_capital caps the cash
+        handed to sizing (a basket slot); max_hold_days overrides the positional time stop."""
         style = POOLS.get(pool)
         if style is None:
             raise BookError("pool must be 'trading' (intraday) or 'investing' (multi-day)")
+        if pool == "trading" and not TRADING_EQUITY_ENABLED:
+            raise BookError("TRADING_POOL_PAUSED: intraday stock longs are paused (council review 2026-12-01: "
+                            "negative open->close drift, no variant positive after charges). Record the idea "
+                            "with shadow_trade instead -- it is scored like a real trade.")
+        if pool == "investing" and source == "ai" and not INVESTING_AI_ENABLED:
+            raise BookError("INVESTING_RULES_ONLY: the investing pool is run by the momentum basket rules "
+                            "(scripts/momentum_basket.py). Record a multi-day idea with shadow_trade "
+                            "(pool 'investing') instead.")
         sym = str(symbol).strip().upper()
         price, tier = self.quote(sym)
         asked = float(entry) if entry is not None else None
@@ -200,11 +254,16 @@ class Book(object):
         if not stop < entry < target:
             raise BookError("long only: need stop < entry < target (got stop %.2f, entry %.2f, target %.2f)"
                             % (stop, entry, target))
-        with _LOCK:
+        with _BookLock(self.path):
             book = load(self.path)
             room = self.sizing_room(book, pool)
             if room <= 0:
                 raise BookError("CAPITAL_CAP: the %s pool's Rs %.0f is fully committed" % (pool, self.cap(pool)))
+            if max_capital is not None:
+                # max_capital = the position's own capital; trader-budget still keeps its cash buffer
+                # (cash_buffer_pct of the pool) out of the cash it is handed, so add it back.
+                buf = float(self.cfg.get("cash_buffer_pct") or 0) / 100.0 * self.cap(pool)
+                room = min(room, float(max_capital) + buf)
             now = self.clock()
             plan = {"symbol": sym, "side": "buy", "setup": setup, "entry": entry, "stop": stop, "target": target,
                     "asset_type": "EQUITY", "trading_style": style, "market": "IN", "exchange": "NSE",
@@ -232,13 +291,15 @@ class Book(object):
                    "max_loss_inr": s.get("net_risk_including_costs"), "net_reward_risk": s.get("net_reward_risk"),
                    "est_charges_inr": (s.get("transaction_costs") or {}).get("total"),
                    "last_price": price, "data_status": tier, "pool_free_inr": round(self.room(book, pool), 2),
-                   "capital_cap_enforced": bool(capital.ENFORCE)}
+                   "capital_cap_enforced": capital.enforced(pool)}
             if asked is not None and entry > asked:
                 out["warnings"].append("asked entry %.2f is below the live price %.2f; sized and risk-checked at "
                                        "the live price (where a fill would happen)" % (asked, price))
             if r["verdict"] == "PASS":
                 pid = "EQ-" + hashlib.sha256(("%s|%s" % (r["fingerprint"], now.isoformat())).encode()).hexdigest()[:10]
                 book["previews"][pid] = dict(out, kind="equity", fingerprint=r["fingerprint"], order=order,
+                                             source=source, setup=setup, sizing_cash=room,
+                                             max_hold_days=int(max_hold_days) if max_hold_days else None,
                                              expires=(now + datetime.timedelta(minutes=PREVIEW_TTL_MIN)).isoformat())
                 out["preview_id"] = pid
                 save(book, self.path)
@@ -249,10 +310,14 @@ class Book(object):
         """Run the trader-options specialist on one index/F&O stock and return its BUY_CE/BUY_PE signals.
         Only SIGNAL VALIDATED + actionable buys get a preview_id; the rest come back with their
         rejection reasons for the AI to read. Spreads/sells are never placeable here."""
+        if not TRADING_OPTIONS_ENABLED:
+            raise BookError("TRADING_POOL_PAUSED: option buys are paused (council review 2026-12-01: a Rs 2,000 "
+                            "stop on one NIFTY lot is ~0.2% of the index, inside 5m noise; weekly buys/debit spreads "
+                            "lose on real prices). Option trades will be re-tested on the recorded chains.")
         budget = float(budget or self.cfg.get("max_loss_per_trade_inr") or 2000.0)
         sigs = self.options_runner(str(underlying).strip().upper(), budget, TRADING_MIN_RR)
         out = []
-        with _LOCK:
+        with _BookLock(self.path):
             book = load(self.path)
             now = self.clock()
             room = self.sizing_room(book, "trading")
@@ -316,7 +381,7 @@ class Book(object):
         AI's reason, kept in the journal next to the outcome so the AI's judgement can be scored."""
         if not rationale or len(str(rationale).strip()) < 10:
             raise BookError("rationale required: say in a sentence or two why you are taking this trade")
-        with _LOCK:
+        with _BookLock(self.path):
             book = load(self.path)
             pv = book["previews"].get(preview_id)
             if pv is None:
@@ -330,15 +395,12 @@ class Book(object):
             if pv["kind"] == "equity":
                 pos = self._fill_equity(book, pv, now)
             else:
+                if not TRADING_OPTIONS_ENABLED:
+                    raise BookError("TRADING_POOL_PAUSED: option buys are paused (council review 2026-12-01)")
                 reasons = self._option_limits(book, pv, today)
                 if reasons:
                     raise BookError("BLOCK: " + "; ".join(reasons))
-                fill = round(float(pv["premium"]) + TICK, 2)
-                pos = {"kind": "option", "pool": "trading", "style": "intraday", "symbol": pv["contract"],
-                       "underlying": pv["underlying"], "expiry": pv["expiry"], "strike": pv["strike"],
-                       "option_type": pv["option_type"], "strategy": pv["strategy"], "qty": int(pv["qty"]),
-                       "entry": fill, "stop": float(pv["stop"]), "target": float(pv["target"]),
-                       "capital_inr": round(fill * int(pv["qty"]), 2), "max_loss_inr": float(pv["max_loss_inr"])}
+                pos = self._fill_option(pv)
             pos.update(id="%s-%s-%d" % (today, pos["symbol"], len(book["positions"]) + 1), status="OPEN",
                        opened_at=now.strftime("%Y-%m-%d %H:%M:%S"), rationale=str(rationale).strip(),
                        preview_id=preview_id)
@@ -349,11 +411,44 @@ class Book(object):
             del book["previews"][preview_id]
             self.journal(book, "OPEN", position_id=pos["id"], symbol=pos["symbol"], pool=pos["pool"],
                          entry=pos["entry"], stop=pos["stop"], target=pos["target"], qty=pos["qty"],
-                         rationale=pos["rationale"])
+                         rationale=pos["rationale"], source=pos.get("source") or "ai")
             save(book, self.path)
             return pos
 
+    def _fill_option(self, pv):
+        """Option buy fill at the LIVE ask (+1 tick), not the preview's premium (which can be 10 min old):
+        refused if it ran > MAX_DRIFT_R past the preview or if the loss to the premium stop now exceeds
+        the per-trade limit (council review 2026-12-01)."""
+        leg = {"underlying": pv["underlying"], "expiry": pv["expiry"], "strike": pv["strike"],
+               "option_type": pv["option_type"], "symbol": pv["contract"]}
+        fill = round(self.option_price(leg, side="ask") + TICK, 2)
+        prem, stop, qty = float(pv["premium"]), float(pv["stop"]), int(pv["qty"])
+        r = prem - stop
+        if fill <= stop:
+            raise BookError("premium %.2f is already at/below the stop %.2f -- the setup failed" % (fill, stop))
+        if r > 0 and fill > prem + MAX_DRIFT_R * r:
+            raise BookError("premium %.2f ran %.2fR past the previewed %.2f -- chasing; preview again"
+                            % (fill, (fill - prem) / r, prem))
+        per = float(self.cfg.get("max_loss_per_trade_inr") or 0)
+        if per and qty * (fill - stop) > per + 0.01:
+            raise BookError("at %.2f the loss to the stop would be Rs %.0f, over the Rs %.0f per-trade limit"
+                            % (fill, qty * (fill - stop), per))
+        return {"kind": "option", "pool": "trading", "style": "intraday", "symbol": pv["contract"],
+                "underlying": pv["underlying"], "expiry": pv["expiry"], "strike": pv["strike"],
+                "option_type": pv["option_type"], "strategy": pv["strategy"], "qty": qty,
+                "entry": fill, "stop": stop, "target": float(pv["target"]),
+                "capital_inr": round(fill * qty, 2),
+                # the specialist's max loss includes charges; a worse live fill can only raise it
+                "max_loss_inr": round(max(float(pv["max_loss_inr"]), qty * (fill - stop)), 2)}
+
     def _fill_equity(self, book, pv, now):
+        if pv["pool"] == "trading" and not TRADING_EQUITY_ENABLED:
+            raise BookError("TRADING_POOL_PAUSED: intraday stock longs are paused (council review 2026-12-01)")
+        if pv["pool"] == "trading" and NIFTY_UP_REQUIRED:
+            nt = self.nifty_trend()           # re-checked at the fill, not just at the preview (up to 10 min old)
+            if not nt["up"]:
+                raise BookError("NIFTY_FILTER at fill: at %s NIFTY %.2f vs open %.2f, EMA20 %.2f"
+                                % (nt["at"], nt["close"], nt["open"], nt["ema20"]))
         price, tier = self.quote(pv["symbol"])
         fill = round(price + TICK, 2)
         r = float(pv["entry"]) - float(pv["stop"])
@@ -374,7 +469,10 @@ class Book(object):
         positions = [{"symbol": p["symbol"], "qty": p["qty"]} for p in self.open_positions(book, pool)
                      if p["kind"] == "equity"]
         now_utc = now.astimezone(datetime.timezone.utc).replace(tzinfo=None)
-        res = risk.check([pv["order"]], self.pool_cfg(pool), portfolio={"cash": self.sizing_room(book, pool), "positions": positions},
+        cash = self.sizing_room(book, pool)
+        if pv.get("sizing_cash") is not None:
+            cash = min(cash, float(pv["sizing_cash"]))
+        res = risk.check([pv["order"]], self.pool_cfg(pool), portfolio={"cash": cash, "positions": positions},
                          prices={pv["symbol"]: float(pv["entry"])}, state=self.pool_state(book, pool), now=now_utc,
                          price_times={pv["symbol"]: now_utc}, market="IN", instruments_path=self.instruments_path)
         r0 = res["results"][0]
@@ -383,9 +481,13 @@ class Book(object):
         if r0["fingerprint"] != pv["fingerprint"]:
             raise BookError("order fingerprint changed since the preview (limits or config changed); preview again")
         qty = int(pv["qty"])
-        return {"kind": "equity", "pool": pool, "style": pv["style"], "symbol": pv["symbol"], "qty": qty,
-                "entry": fill, "stop": float(pv["stop"]), "target": float(pv["target"]),
-                "capital_inr": round(fill * qty, 2), "max_loss_inr": pv["max_loss_inr"], "data_status": tier}
+        pos = {"kind": "equity", "pool": pool, "style": pv["style"], "symbol": pv["symbol"], "qty": qty,
+               "entry": fill, "stop": float(pv["stop"]), "target": float(pv["target"]),
+               "capital_inr": round(fill * qty, 2), "max_loss_inr": pv["max_loss_inr"], "data_status": tier,
+               "source": pv.get("source") or "ai", "setup": pv.get("setup")}
+        if pv.get("max_hold_days"):
+            pos["max_hold_days"] = int(pv["max_hold_days"])
+        return pos
 
     def _charges(self, pos, exit_px, day):
         asset = "OPTIONS" if pos["kind"] == "option" else "EQUITY"
@@ -401,20 +503,23 @@ class Book(object):
         pos.update(status="CLOSED", exit=round(float(exit_px), 2), exit_reason=reason,
                    closed_at=now.strftime("%Y-%m-%d %H:%M:%S"), gross_inr=round(gross, 2), net_inr=round(net, 2),
                    R=round(gross / risk_inr, 2) if risk_inr > 0 else None)
+        if reason == "STOP" and float(exit_px) < float(pos["stop"]) - TICK - 1e-9:
+            pos["gap_through"] = True          # realised loss beyond the planned stop (gap / sparse marks)
         book["orders"].append({"pool": pos["pool"], "status": "filled", "kind": "exit", "side": "sell",
                                "symbol": pos["symbol"], "qty": pos["qty"], "date": day, "at": now.isoformat(),
                                "pnl": round(net, 2), "position_id": pos["id"]})
         self.journal(book, "CLOSE", position_id=pos["id"], symbol=pos["symbol"], pool=pos["pool"], reason=reason,
-                     exit=pos["exit"], net_inr=pos["net_inr"], R=pos["R"])
+                     exit=pos["exit"], net_inr=pos["net_inr"], R=pos["R"], source=pos.get("source") or "ai")
         return pos
 
-    def option_price(self, pos):
+    def option_price(self, pos, side="bid"):
+        """Live price of one option leg from the chain: side "bid" (to sell / mark) or "ask" (to buy)."""
         ch = self.provider.get_option_chain(pos["underlying"], expiry=pos["expiry"])
         ch = ch.to_dict() if hasattr(ch, "to_dict") else ch
         for s in ch.get("strikes") or []:
             if abs(float(s.get("strike") or 0) - float(pos["strike"])) < 1e-6:
                 leg = s.get(str(pos["option_type"]).lower()) or {}
-                px = leg.get("bid") or leg.get("last_price")
+                px = leg.get(side) or leg.get("last_price")
                 if px:
                     return float(px)
         raise BookError("no chain price for %s" % pos["symbol"])
@@ -423,7 +528,7 @@ class Book(object):
         """Close an open position at the live price (-1 tick). `reason` is required (journal)."""
         if not reason or len(str(reason).strip()) < 5:
             raise BookError("reason required for a discretionary exit")
-        with _LOCK:
+        with _BookLock(self.path):
             book = load(self.path)
             pos = next((p for p in self.open_positions(book) if p["id"] == position_id), None)
             if pos is None:
@@ -435,11 +540,12 @@ class Book(object):
 
     # ------------------------------------------------------------ deterministic exits
     def mark(self):
-        """Walk every open position: stop / target from bars since entry (stop checked first), intraday
-        flat by 15:20, positional time stop after MAX_HOLD_DAYS. Runs without the AI -- exits are rules,
-        not opinions. Returns the list of positions it closed plus marks for the rest."""
-        closed, marks = [], []
-        with _LOCK:
+        """Walk every open position: stop / target from bars after the fill (stop checked first), intraday
+        flat by 15:20 at the 15:15 bar's close, positional stops on today's 5m bars (GTT-like) and a time
+        stop after max_hold_days. Also walks open SHADOW trades with the same rules. Runs without the AI --
+        exits are rules, not opinions. Returns the positions it closed plus marks for the rest."""
+        closed, marks, shadow_closed = [], [], []
+        with _BookLock(self.path):
             book = load(self.path)
             now = self.clock()
             for pos in self.open_positions(book):
@@ -453,22 +559,55 @@ class Book(object):
                 else:
                     marks.append({"id": pos["id"], "symbol": pos["symbol"], "last": pos.get("last"),
                                   "open_R": pos.get("open_R")})
+            for sh in [x for x in book["shadow"] if x.get("status") == "OPEN"]:
+                try:
+                    hit = self._walk(sh, now)
+                except Exception:
+                    continue                  # a shadow mark error just waits for the next mark
+                if hit:
+                    shadow_closed.append(self._close_shadow(book, sh, hit[0], hit[1], now))
             save(book, self.path)
-        return {"closed": closed, "open": marks}
+        return {"closed": closed, "open": marks, "shadow_closed": shadow_closed}
+
+    @staticmethod
+    def _ceil5(dt):
+        """'HH:MM' of the first 5m bar that starts at/after `dt` (the fill's own bar holds pre-fill prices)."""
+        mins = dt.hour * 60 + dt.minute
+        if dt.second or mins % 5:
+            mins = (mins // 5 + 1) * 5
+        return "%02d:%02d" % divmod(mins, 60)
 
     def _walk(self, pos, now):
         stop, target, entry = float(pos["stop"]), float(pos["target"]), float(pos["entry"])
         opened = datetime.datetime.strptime(pos["opened_at"], "%Y-%m-%d %H:%M:%S")
+        today = now.date().isoformat()
+        oday = opened.date().isoformat()
+        held = None
         if pos["kind"] == "option":
             px = self.option_price(pos)
             bars = [{"l": px, "h": px, "c": px, "o": px}]
         elif pos["style"] == "intraday":
-            d = self.provider.get_intraday_data(pos["symbol"], interval="5m", range_str="1d")
-            day = opened.date().isoformat()
-            bars = [b for b in (d.get("bars") or []) if b.get("date") == day and b.get("start", "") >= opened.strftime("%H:%M")]
+            d = self.provider.get_intraday_data(pos["symbol"], interval="5m",
+                                                range_str="1d" if today == oday else "5d")
+            first = self._ceil5(opened)
+            # bars after the fill's own bar, up to the 15:15 bar: a 15:20+ print (closing auction) is past flat-by
+            bars = [b for b in (d.get("bars") or []) if b.get("date") == oday and first <= b.get("start", "") < "15:20"]
         else:
-            d = self.provider.get_historical_data(pos["symbol"], range_str="3mo", interval="1d")
-            bars = [b for b in (d.get("bars") or []) if b.get("date", "") > opened.date().isoformat()]
+            age = (now.date() - opened.date()).days
+            d = self.provider.get_historical_data(pos["symbol"], range_str="3mo" if age < 80 else "2y", interval="1d")
+            daily = [b for b in (d.get("bars") or []) if oday < b.get("date", "") < today]
+            intra = []
+            if today >= oday:
+                try:
+                    di = self.provider.get_intraday_data(pos["symbol"], interval="5m", range_str="1d")
+                    first = self._ceil5(opened) if today == oday else "00:00"
+                    intra = [b for b in (di.get("bars") or []) if b.get("date") == today and b.get("start", "") >= first]
+                except Exception:
+                    intra = []
+                if not intra and today > oday:      # no 5m bars: fall back to today's daily bar
+                    intra = [b for b in (d.get("bars") or []) if b.get("date") == today]
+            bars = daily + intra
+            held = len(daily) + (1 if (intra and today > oday) else 0)
         for b in bars:
             if b.get("l") is not None and float(b["l"]) <= stop:
                 o = b.get("o")
@@ -483,11 +622,102 @@ class Book(object):
             if last is None:
                 raise BookError("flat-by due but no price for %s" % pos["symbol"])
             return last - TICK, "FLAT_BY"
-        if pos["style"] == "positional" and last is not None:
-            held = len(bars)
+        if pos["style"] == "positional" and last is not None and held is not None:
             if held >= int(pos.get("max_hold_days") or MAX_HOLD_DAYS):
                 return last - TICK, "TIME"
         return None
+
+    # ------------------------------------------------------------ shadow decisions (scored, never filled)
+    def shadow_trade(self, pool, symbol, stop, target, p_win, rationale, base_rate=None):
+        """Record what the AI WOULD trade, at the live price + 1 tick, without capital or a fill. Walked by
+        mark() with the real exit rules and scored at a hypothetical Rs-2,000-risk size after charges, so
+        the AI's judgement (and its p_win calibration) is measured while live trading is paused."""
+        style = POOLS.get(pool)
+        if style is None:
+            raise BookError("pool must be 'trading' or 'investing'")
+        if not rationale or len(str(rationale).strip()) < 10:
+            raise BookError("rationale required: why this trade, and what makes it better than the average alert")
+        try:
+            p = float(p_win)
+        except (TypeError, ValueError):
+            raise BookError("p_win required: your probability (0-1) that this trade ends with a net profit")
+        if not 0.0 < p < 1.0:
+            raise BookError("p_win must be strictly between 0 and 1")
+        now = self.clock()
+        cutoff = risk.hhmm(self.cfg.get("no_entries_after") or "15:00", "no_entries_after")
+        if not (datetime.time(9, 15) <= now.time() <= cutoff):
+            raise BookError("shadow trades follow the real window: 09:15 to %s IST" % cutoff.strftime("%H:%M"))
+        sym = str(symbol).strip().upper()
+        price, tier = self.quote(sym)
+        entry, stop, target = round(price + TICK, 2), float(stop), float(target)
+        if not stop < entry < target:
+            raise BookError("long only: need stop < entry < target (entry would be %.2f)" % entry)
+        per = float(self.cfg.get("max_loss_per_trade_inr") or 2000.0)
+        cap = float(self.cfg.get("max_order_inr") or self.cfg.get("budget") or 100000.0)
+        qty = max(1, min(int(per // (entry - stop)), int(cap // entry)))
+        with _BookLock(self.path):
+            book = load(self.path)
+            today = now.date().isoformat()
+            n_today = sum(1 for x in book["shadow"] if x["pool"] == pool and x["opened_at"][:10] == today)
+            limit = int(self.cfg.get("max_trades_per_day") or 3)
+            if n_today >= limit:
+                raise BookError("shadow trades follow the real %d entries/day limit per pool" % limit)
+            row = {"id": "SH-%s-%s-%d" % (today, sym, len(book["shadow"]) + 1), "kind": "equity", "pool": pool,
+                   "style": style, "symbol": sym, "qty": qty, "entry": entry, "stop": stop, "target": target,
+                   "p_win": round(p, 3), "base_rate": base_rate, "rationale": str(rationale).strip(),
+                   "data_status": tier, "status": "OPEN", "opened_at": now.strftime("%Y-%m-%d %H:%M:%S")}
+            book["shadow"].append(row)
+            self.journal(book, "SHADOW_OPEN", position_id=row["id"], symbol=sym, pool=pool, entry=entry, stop=stop,
+                         target=target, p_win=row["p_win"], rationale=row["rationale"])
+            save(book, self.path)
+            return row
+
+    def _close_shadow(self, book, sh, exit_px, reason, now):
+        day = now.date().isoformat()
+        gross = (float(exit_px) - float(sh["entry"])) * int(sh["qty"])
+        chg = SHADOW_CHARGE_INR if SHADOW_CHARGE_INR is not None else self._charges(sh, exit_px, day)
+        risk_inr = (float(sh["entry"]) - float(sh["stop"])) * int(sh["qty"])
+        net = gross - chg
+        sh.update(status="CLOSED", exit=round(float(exit_px), 2), exit_reason=reason,
+                  closed_at=now.strftime("%Y-%m-%d %H:%M:%S"), gross_inr=round(gross, 2), net_inr=round(net, 2),
+                  R=round(gross / risk_inr, 2) if risk_inr > 0 else None,
+                  net_R=round(net / risk_inr, 2) if risk_inr > 0 else None)
+        self.journal(book, "SHADOW_CLOSE", position_id=sh["id"], symbol=sh["symbol"], pool=sh["pool"], reason=reason,
+                     exit=sh["exit"], net_inr=sh["net_inr"], R=sh["R"], p_win=sh.get("p_win"))
+        return sh
+
+    def shadow_stats(self, pool=None):
+        """The AI's shadow record: net R and Rs after charges, hit rate, and whether its p_win beats the base
+        rate (Brier score; lower is better). Skill = positive net R AND brier < brier_base over >= 100 trades."""
+        rows = [x for x in load(self.path).get("shadow", []) if pool is None or x["pool"] == pool]
+        done = [x for x in rows if x.get("status") == "CLOSED"]
+        out = {"open": sum(1 for x in rows if x.get("status") == "OPEN"), "closed": len(done),
+               "needed_for_verdict": 100}
+        if not done:
+            return out
+        ys = [1.0 if x["net_inr"] > 0 else 0.0 for x in done]
+        ps = [float(x.get("p_win") or 0.5) for x in done]
+        base = sum(ys) / len(ys)
+        out.update(wins=int(sum(ys)), hit_rate=round(base, 3),
+                   avg_p_win=round(sum(ps) / len(ps), 3),
+                   net_inr=round(sum(x["net_inr"] for x in done), 2),
+                   avg_net_R=round(sum(float(x.get("net_R") or 0) for x in done) / len(done), 3),
+                   brier=round(sum((p - y) ** 2 for p, y in zip(ps, ys)) / len(ys), 4),
+                   brier_base=round(sum((base - y) ** 2 for y in ys) / len(ys), 4),
+                   by_exit={k: sum(1 for x in done if x["exit_reason"] == k) for k in sorted(set(x["exit_reason"] for x in done))})
+        return out
+
+    def journal_stats(self, pool=None):
+        """Real (filled) record per pool: trades, wins, net Rs, avg R, charges paid."""
+        book = load(self.path)
+        out = {}
+        for pl in ([pool] if pool else list(POOLS)):
+            done = [p for p in book["positions"] if p["pool"] == pl and p["status"] == "CLOSED"]
+            out[pl] = {"trades": len(done), "wins": sum(1 for p in done if p["net_inr"] > 0),
+                       "net_inr": round(sum(p["net_inr"] for p in done), 2),
+                       "charges_inr": round(sum(p["gross_inr"] - p["net_inr"] for p in done), 2),
+                       "avg_R": round(sum(float(p.get("R") or 0) for p in done) / len(done), 2) if done else None}
+        return out
 
     # ------------------------------------------------------------ views
     def summary(self):

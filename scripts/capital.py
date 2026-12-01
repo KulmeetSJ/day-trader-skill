@@ -43,6 +43,15 @@ POOLS = ("trading", "investing")
 # it; sizing gets the whole pool cap as cash, so each trade is sized as if the pool were empty. Per-trade
 # loss, daily loss, trades/day, net R:R and every trader-risk BLOCK are unaffected. Set True to restore.
 ENFORCE = False
+# Per-pool override (council plan P2, user approved 2026-12-01): the INVESTING pool now runs the rules-based
+# momentum basket (scripts/momentum_basket.py) and must never commit more than its Rs 1,00,000. The trading pool
+# keeps the testing-stage setting above.
+ENFORCE_POOLS = {"investing": True}
+
+
+def enforced(pool):
+    """Is the capital cap enforced for `pool`? ENFORCE_POOLS wins over the global ENFORCE."""
+    return bool(ENFORCE_POOLS.get(pool, ENFORCE))
 
 
 def cap_inr(cfg, pool="trading"):
